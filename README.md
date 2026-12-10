@@ -34,7 +34,10 @@ Vanilla JS, no npm, no CDN, no build. The server needs four Python packages
 plain JSON replies) exposing the store as twelve tools: `memory_list`,
 `memory_index`, `memory_search`, `memory_get`, `memory_write`, `memory_edit`,
 `memory_delete`, `memory_history`, `memory_pins`, `memory_recent`,
-`memory_issue_pass`, `memory_revoke_pass`. This is how Claude reaches the
+`memory_issue_pass`, `memory_revoke_pass`. An instance with `MEMORY_GRAB_URL`
+set adds `memory_grab`: a grab service picks the lines that answer a question,
+and the tool uses the BM25 ranked search when that service is busy or down
+(`grabclient.py`, [operations](docs/operations.md)). This is how Claude reaches the
 store; there is no client to install and nothing on the client side to keep
 up to date, since the tools and their instructions come from the server.
 

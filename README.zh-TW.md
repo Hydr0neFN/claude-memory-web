@@ -19,7 +19,7 @@
 
 ## 連接 Claude (MCP)
 
-`POST /mcp` 是一個 Model Context Protocol 伺服器（Streamable HTTP、無狀態、純 JSON 回應），對外提供十二個工具：`memory_list`、`memory_index`、`memory_search`、`memory_get`、`memory_write`、`memory_edit`、`memory_delete`、`memory_history`、`memory_pins`、`memory_recent`、`memory_issue_pass`、`memory_revoke_pass`。這就是 Claude 存取儲存庫的方式；不用裝用戶端，用戶端也不用管任何更新，因為所有工具及其說明皆由伺服器提供。
+`POST /mcp` 是一個 Model Context Protocol 伺服器（Streamable HTTP、無狀態、純 JSON 回應），對外提供十二個工具：`memory_list`、`memory_index`、`memory_search`、`memory_get`、`memory_write`、`memory_edit`、`memory_delete`、`memory_history`、`memory_pins`、`memory_recent`、`memory_issue_pass`、`memory_revoke_pass`。設了 `MEMORY_GRAB_URL` 的 instance 會多一個 `memory_grab`：由外部的 grab 服務挑出能回答問題的那幾行；grab 服務忙碌或連不上時，改用 BM25 排序搜尋（見 `grabclient.py`）。這就是 Claude 存取儲存庫的方式；不用裝用戶端，用戶端也不用管任何更新，因為所有工具及其說明皆由伺服器提供。
 
 - **claude.ai / Claude 應用程式**：Settings → Connectors → Add custom connector，URL 填入 `https://<host>/mcp`。Claude 會自己註冊（RFC 7591），把你導向到 `/oauth/authorize`，以 Google/GitHub 登入後按下 Allow。該連線會列在 UI 的 MCP 頁面（`/#/keys`）中的 *Connected apps* 底下，也可以在這裡中斷連線。
 - **Claude Code**：在 MCP 頁面簽發一把金鑰，頁面會直接提供組好的指令：
