@@ -35,6 +35,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 import apikeys
+import grabclient
 import mcpoauth
 import mcpserver
 import dstokens
@@ -2873,12 +2874,32 @@ MCP_UPSTREAM_MAX_BODY = 1024 * 1024
 # someone else's vault; empty means today's text.
 CONSENT_LABEL = os.environ.get("MEMORY_CONSENT_LABEL", "")
 
+# memory_grab (README "memory_grab"): the fw13 grabber behind llm-gate, for the
+# owner's instance only. Unset MEMORY_GRAB_URL leaves this instance without the
+# tool. MEMORY_GRAB_KEY_FILE holds llm-gate's vault-only key (default .grab.key
+# next to main.py); MEMORY_GRAB_BUDGET_S caps one grab call (default 8 s).
+GRAB_URL = os.environ.get("MEMORY_GRAB_URL", "").strip()
+GRABBER = None
+if GRAB_URL and urllib.parse.urlsplit(GRAB_URL).scheme not in ("http", "https"):
+    sys.stderr.write("memory: MEMORY_GRAB_URL is not an http(s) URL; memory_grab off\n")
+elif GRAB_URL:
+    try:
+        _grab_budget = float(os.environ.get("MEMORY_GRAB_BUDGET_S") or 8)
+    except ValueError:
+        _grab_budget = 8.0
+    GRABBER = grabclient.Grabber(
+        GRAB_URL,
+        os.environ.get("MEMORY_GRAB_KEY_FILE")
+        or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".grab.key"),
+        _grab_budget)
+
 mcp = mcpserver.Server(app, TOKEN, sections_of, VAULT,
                        os.environ.get("MEMORY_PUBLIC_URL", "").rstrip("/"),
                        sorted(READONLY_CATEGORIES),
                        find_section_bounds=find_section_bounds,
                        fence_mask=fence_mask,
-                       section_headers=section_headers)
+                       section_headers=section_headers,
+                       grab=GRABBER)
 
 
 ds_scoped = dstokens.Scoped(mcp, dstore, do_search, mcpserver.ToolError, mcpserver.TOOLS)
