@@ -366,7 +366,8 @@ GRAB_TOOL = {
     "annotations": READ,
 }
 GRAB_READING = ("Reading: memory_grab first for a question (it falls back to a ranked\n"
-                "search by itself); memory_search for an exact name or term.")
+                "search by itself). It takes 5-10 s: call it in the same step as other\n"
+                "tools that do not need its result. memory_search for an exact name or term.")
 
 PASS_HOWTO = """\
 pass: {secret}
