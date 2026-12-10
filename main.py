@@ -2874,8 +2874,9 @@ MCP_UPSTREAM_MAX_BODY = 1024 * 1024
 # someone else's vault; empty means today's text.
 CONSENT_LABEL = os.environ.get("MEMORY_CONSENT_LABEL", "")
 
-# memory_grab (README "memory_grab"): the fw13 grabber behind llm-gate, for the
-# owner's instance only. Unset MEMORY_GRAB_URL leaves this instance without the
+# memory_grab (README "memory_grab"): the fw13 grabber behind llm-gate. A grab
+# service answers from one vault's export, so each instance gets its own service
+# and key (dad: the gate's vault2 class). Unset MEMORY_GRAB_URL leaves this instance without the
 # tool. MEMORY_GRAB_KEY_FILE holds llm-gate's vault-only key (default .grab.key
 # next to main.py); MEMORY_GRAB_BUDGET_S caps one grab call (default 8 s).
 GRAB_URL = os.environ.get("MEMORY_GRAB_URL", "").strip()

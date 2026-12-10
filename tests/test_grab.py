@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""memory_grab: the fw13 grab tool on the owner's instance (grabclient.py, mcpserver.py).
+"""memory_grab: the fw13 grab tool (grabclient.py, mcpserver.py).
 
 Imports the real app against a throwaway data dir, with MEMORY_GRAB_URL pointing at a
 mock llm-gate in a thread, and drives MCP in-process. Needs the app's venv, no service:

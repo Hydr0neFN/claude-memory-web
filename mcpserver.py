@@ -342,13 +342,13 @@ TOOLS += [
 TOOL_NAMES = {t["name"] for t in TOOLS}
 
 # memory_grab exists only on an instance given a grabclient.Grabber (MEMORY_GRAB_URL in
-# main.py). It stays out of TOOLS, so the dad instance and the DeepSeek scoped tokens
+# main.py). It stays out of TOOLS, so an instance without MEMORY_GRAB_URL and the DeepSeek scoped tokens
 # (dstokens.py) never list it.
 GRAB_TOOL = {
     "name": "memory_grab",
     "title": "Answer a question from the store",
     "description": "Ask a question in plain words; returns the stored lines that answer it, "
-                   "picked on the owner's fw13 server (embeddings, rerank and a small LLM over "
+                   "picked on the fw13 server (embeddings, rerank and a small LLM over "
                    "a nightly export). Use it first for a question. Use memory_search for an "
                    "exact name or term and memory_get for a known section. When fw13 is busy "
                    "or off, it returns a ranked search at once. Hits from categories changed "
@@ -519,7 +519,7 @@ class Server:
             self.tools = [dict(t, description=t["description"] + " " + note)
                           if t["name"] in ("memory_write", "memory_delete") else t
                           for t in TOOLS]
-        # memory_grab: only with a grabclient.Grabber (the owner's instance).
+        # memory_grab: only with a grabclient.Grabber (MEMORY_GRAB_URL set).
         self.grab = grab
         if grab is not None:
             self.tools = list(self.tools) + [GRAB_TOOL]

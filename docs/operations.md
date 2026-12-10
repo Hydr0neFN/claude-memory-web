@@ -53,7 +53,7 @@ code, which is how a single install has always worked.
 | `MEMORY_INSTANCE_NAME` | `owner` | whose vault: named in `/mcp` serverInfo and instructions, list/index output, the consent page |
 | `MEMORY_FLAG_DIR` | the parent of `MEMORY_DATA_DIR` | `READONLY` / `ALERT` replication flags (see `replflag.py`) |
 | `MEMORY_NODE` | unset | `X-Memory-Node` on every response, so a watchdog can tell which node the public hostname reaches |
-| `MEMORY_GRAB_URL` | unset = no `memory_grab` tool | base URL of a grab service (`GET /v1/vault/health`, `POST /v1/vault/grab`); set it on the owner's instance only |
+| `MEMORY_GRAB_URL` | unset = no `memory_grab` tool | base URL of a grab service (`GET /v1/vault/health`, `POST /v1/vault/grab`); a grab service answers from one vault's export only, so each instance needs its own grab service and key |
 | `MEMORY_GRAB_KEY_FILE` | `.grab.key` next to `main.py` | bearer key for the grab service: the first line that is not empty and not a `#` comment, read again on every call |
 | `MEMORY_GRAB_BUDGET_S` | `8` (3 to 60) | time limit of one `memory_grab` call, queue wait included |
 | `MEMORY_READONLY_CATEGORIES` | unset | comma list of categories every client credential may read but never PUT/DELETE (403); a relative's `protocol`, rendered by `replication/memprotocol-sync` |

@@ -1,4 +1,4 @@
-"""fw13 grab client for the memory_grab MCP tool (the owner's instance only).
+"""fw13 grab client for the memory_grab MCP tool (an instance with MEMORY_GRAB_URL; one grab service per vault).
 
 The fw13 grabber (vault-advisor behind llm-gate) answers a question with the vault lines
 that answer it: embeddings + rerank + a small LLM pick, over a nightly export of this
