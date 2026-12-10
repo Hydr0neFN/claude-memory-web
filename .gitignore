@@ -12,6 +12,7 @@ __pycache__/
 # and this repo is public. auth.json is created by manage_auth.py, not by a
 # checkout.
 auth.json
+.grab.key
 auth.json.tmp
 apikeys.json
 apikeys.json*.tmp

@@ -20,11 +20,12 @@ that writes takes the `etag` a previous read returned. No session keeps a
 cache here, so the etag travels through the model's own context instead, which
 is the rule the protocol already gives every session (re-get before every put).
 """
+import asyncio
 import difflib
 import json
 import re
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timezone
 
 SERVER_NAME = "claude-memory"
 SERVER_VERSION = "1.1.0"
@@ -340,6 +341,33 @@ TOOLS += [
 ]
 TOOL_NAMES = {t["name"] for t in TOOLS}
 
+# memory_grab exists only on an instance given a grabclient.Grabber (MEMORY_GRAB_URL in
+# main.py). It stays out of TOOLS, so the dad instance and the DeepSeek scoped tokens
+# (dstokens.py) never list it.
+GRAB_TOOL = {
+    "name": "memory_grab",
+    "title": "Answer a question from the store",
+    "description": "Ask a question in plain words; returns the stored lines that answer it, "
+                   "picked on the owner's fw13 server (embeddings, rerank and a small LLM over "
+                   "a nightly export). Use it first for a question. Use memory_search for an "
+                   "exact name or term and memory_get for a known section. When fw13 is busy "
+                   "or off, it returns a ranked search at once. Hits from categories changed "
+                   "after the export are added from the live store. Memory categories only "
+                   "(no docs, no skills).",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "question": {"type": "string", "description": "The question, in plain words."},
+            "k": {"type": "integer", "minimum": 1, "maximum": 12, "default": 6,
+                  "description": "How many sections to return."},
+        },
+        "required": ["question"],
+    },
+    "annotations": READ,
+}
+GRAB_READING = ("Reading: memory_grab first for a question (it falls back to a ranked\n"
+                "search by itself); memory_search for an exact name or term.")
+
 PASS_HOWTO = """\
 pass: {secret}
 id {id} | docs: {slugs} | {mode} | expires after 5 min idle (each use extends it), 2 h max
@@ -464,7 +492,7 @@ def unquote_etag(value: str) -> str:
 class Server:
     def __init__(self, app, token: str, sections_of, vault: str = "owner",
                  public_url: str = "", readonly=(), find_section_bounds=None,
-                 fence_mask=None, section_headers=None) -> None:
+                 fence_mask=None, section_headers=None, grab=None) -> None:
         self.app = app
         self.token = token
         self.sections_of = sections_of
@@ -491,6 +519,13 @@ class Server:
             self.tools = [dict(t, description=t["description"] + " " + note)
                           if t["name"] in ("memory_write", "memory_delete") else t
                           for t in TOOLS]
+        # memory_grab: only with a grabclient.Grabber (the owner's instance).
+        self.grab = grab
+        if grab is not None:
+            self.tools = list(self.tools) + [GRAB_TOOL]
+            self.instructions = self.instructions.replace(
+                "Reading: memory_search first.", GRAB_READING)
+        self.tool_names = {t["name"] for t in self.tools}
 
     async def rest(self, method: str, path: str, query: dict = None, body: bytes = b"",
                    actor: str = "mcp", extra: dict = None):
@@ -911,6 +946,94 @@ class Server:
         except (TypeError, ValueError):
             return str(value).replace("T", " ")[:16]
 
+    @staticmethod
+    def _age_text(value) -> str:
+        try:
+            return "%.1f" % float(value)
+        except (TypeError, ValueError):
+            return "?"
+
+    async def _changed_since(self, exported, actor: str) -> set:
+        """Category names with a commit after the fw13 export time (empty when unknown)."""
+        try:
+            t0 = datetime.fromisoformat(str(exported).replace("Z", "+00:00"))
+        except ValueError:
+            return set()
+        if t0.tzinfo is None:
+            t0 = t0.replace(tzinfo=timezone.utc)
+        days = max(1, min(90, (datetime.now(timezone.utc) - t0).days + 1))
+        try:
+            _, _, out = await self.rest("GET", "/memory/recent",
+                                        {"days": days, "ns": "memory", "limit": 200}, actor=actor)
+            records = json.loads(out.decode("utf-8"))
+        except Exception:
+            return set()
+        names = set()
+        for rec in records:
+            try:
+                when = datetime.fromisoformat(str(rec.get("date") or ""))
+            except ValueError:
+                continue
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            if rec.get("kind") != "doc" and rec.get("name") and when > t0:
+                names.add(str(rec["name"]))
+        return names
+
+    async def _grab_call(self, args: dict, actor: str) -> str:
+        if self.grab is None:
+            raise ToolError("memory_grab is not enabled on this instance; use memory_search")
+        question = " ".join(str(args.get("question") or "").split())
+        if not question:
+            raise ToolError("question must not be empty")
+        question = question[:2000]       # the grabber cuts to the same length
+        raw_k = args.get("k")
+        try:
+            k = 6 if raw_k is None else int(raw_k)
+        except (TypeError, ValueError):
+            raise ToolError("k must be a whole number from 1 to 12")
+        k = max(1, min(k, 12))
+        self.grab.start()
+        if self.grab.state == "unknown":
+            await self.grab.check()
+        # The ranked search runs beside the grab: it is the answer when fw13 cannot
+        # give one, and the source of lines written after the fw13 export.
+        query = {"q": question, "scope": "memory", "mode": "rank", "full": 0, "limit": 20}
+        search = asyncio.ensure_future(self.rest("GET", "/memory/search", query, actor=actor))
+        try:
+            if self.grab.state == "ready":
+                data, why = await self.grab.grab(question, k)
+            else:
+                data, why = None, "%s: %s" % (self.grab.state, self.grab.why)
+        except BaseException:
+            search.cancel()
+            raise
+        try:
+            _, _, out = await search
+            hits = json.loads(out.decode("utf-8"))
+        except Exception as exc:
+            if data is None:
+                raise ToolError("fw13 grab unavailable (%s) and the ranked search failed: %s"
+                                % (why, exc))
+            hits = []
+        if data is None:
+            head = ("(fw13 grab unavailable -- %s. Ranked search instead; hits are snippets: "
+                    "read one with memory_get name=<category> section=<section>.)\n" % why)
+            return _cap_total(head + self._search_text(hits[:8], "rank", False))
+        export = data.get("export") if isinstance(data.get("export"), dict) else {}
+        mode = data.get("mode") if data.get("mode") in ("llm", "retrieval") else "retrieval"
+        head = ("(fw13 grab: mode=%s, %s sections, export %s h old%s. Lines are verbatim; "
+                "memory_get name=<category> section=<heading> reads a whole section.)\n" % (
+                    mode, data.get("n_sections", "?"), self._age_text(export.get("age_h")),
+                    ", STALE: check new facts with memory_search" if export.get("stale") else ""))
+        text = head + data["md"].rstrip("\n")
+        fresh = await self._changed_since(export.get("exported_utc"), actor)
+        newer = [h for h in hits if h.get("category") in fresh][:8]
+        if newer:
+            text += ("\n\n## Changed after the fw13 export (ranked search, snippets)\n"
+                     + self._search_text(newer, "rank", False))
+        return _cap_total(_line_cap(text))
+
     async def call(self, name: str, args: dict, actor: str) -> str:
         if name == "memory_list":
             _, hdrs, out = await self.rest("GET", self._base(args), actor=actor)
@@ -933,6 +1056,9 @@ class Server:
             data = json.loads(out.decode("utf-8"))
             text = await self._index_text(ns, data, detail, prefix, actor)
             return _cap_total(self._head(hdrs) + _line_cap(text))
+
+        if name == "memory_grab":
+            return await self._grab_call(args, actor)
 
         if name == "memory_search":
             fmt = self._format_arg(args)
@@ -1191,6 +1317,8 @@ class Server:
         if method == "ping":
             return rpc_result(mid, {})
         if method == "tools/list":
+            if self.grab is not None:
+                self.grab.start()        # first check now, so the first memory_grab need not wait
             return rpc_result(mid, {"tools": self.tools})
         if method in ("resources/list", "prompts/list", "resources/templates/list"):
             key = {"resources/list": "resources", "prompts/list": "prompts",
@@ -1199,7 +1327,7 @@ class Server:
         if method == "tools/call":
             name = params.get("name")
             args = params.get("arguments") or {}
-            if name not in TOOL_NAMES:
+            if name not in self.tool_names:
                 return rpc_error(mid, -32602, "unknown tool: %s" % name)
             if not isinstance(args, dict):
                 return rpc_error(mid, -32602, "arguments must be an object")
