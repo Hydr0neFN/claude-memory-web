@@ -112,6 +112,10 @@
 
   /* ------------------------------------------------------------------ api */
 
+  // true until /auth/me has answered: boot's early fetches may 401 on a signed-out
+  // load, and showLogin(me) there knows more than a bare showLogin() does
+  var booting = true;
+
   function api(path, opts) {
     opts = opts || {};
     var headers = { 'X-Memory-Actor': ACTOR };
@@ -123,7 +127,7 @@
       credentials: 'same-origin',
       cache: 'no-store'
     }).then(function (res) {
-      if (res.status === 401) { showLogin(); throw new Error('signed out'); }
+      if (res.status === 401) { if (!booting) showLogin(); throw new Error('signed out'); }
       return res;
     });
   }
@@ -189,10 +193,12 @@
     }
   }
 
-  function showApp() {
+  // `loaded`: the index fetches boot already started, so a page load does not
+  // wait for /auth/me before asking for data.
+  function showApp(loaded) {
     $('login').classList.add('hidden');
     $('app').classList.remove('hidden');
-    return refreshIndexes().then(route);
+    return (loaded || refreshIndexes()).then(route);
   }
 
   // quiet = the user dismissed something; it reads as a note, not as a failure
@@ -251,21 +257,21 @@
     return apiJSON('/memory/index').then(function (idx) {
       state.index = idx;
       renderSidebar();
-    }).catch(function (err) { toast(err.message, true); });
+    }).catch(function (err) { if (err.message !== 'signed out') toast(err.message, true); });
   }
 
   function loadDocs() {
     return apiJSON('/docs/index').then(function (idx) {
       state.docs = idx;
       renderSidebar();
-    }).catch(function (err) { toast(err.message, true); });
+    }).catch(function (err) { if (err.message !== 'signed out') toast(err.message, true); });
   }
 
   function loadSkills() {
     return apiJSON('/skills/index').then(function (idx) {
       state.skills = idx;
       renderSidebar();
-    }).catch(function (err) { toast(err.message, true); });
+    }).catch(function (err) { if (err.message !== 'signed out') toast(err.message, true); });
   }
 
   // wherever the category index is refreshed, the doc and skill indexes are
@@ -2216,15 +2222,20 @@
 
   /* ----------------------------------------------------------------- boot */
 
+  // Signed out, these answer 401 and the loaders stay quiet (booting), so
+  // starting them beside /auth/me costs nothing and saves one round trip when
+  // signed in.
+  var firstLoad = refreshIndexes();
   fetch('/auth/me', { credentials: 'same-origin', cache: 'no-store' })
     .then(function (r) { return r.json(); })
     .then(function (me) {
+      booting = false;
       // Remember it even when signed in: this is the only time the page learns
       // whether Google is configured, and showLogin() needs it later if the
       // session expires while the tab is open.
       if (me && me.providers) authInfo = me;
       if (me.email) $('logout-btn').title = 'Sign out (signed in as ' + me.email + ')';
-      return me.authenticated ? showApp() : showLogin(me);
+      return me.authenticated ? showApp(firstLoad) : showLogin(me);
     })
-    .catch(function () { showLogin(); });
+    .catch(function () { booting = false; showLogin(); });
 })();

@@ -2081,44 +2081,55 @@ def index(request: Request, prefix: str = ""):
     return JSONResponse(out)
 
 
-_rank_cache = {}   # scope -> (signature of the files it was built from, searchrank.Index)
+_rank_units = {}   # kind -> (signature of the files it was built from, [searchrank.Unit])
+_rank_cache = {}   # scope -> (signature of its kinds, searchrank.Index)
 _rank_lock = threading.Lock()   # sync routes run in a threadpool; build once, not per request
+_RANK_KINDS = {"memory": ("memory",), "docs": ("doc",), "skills": ("skill",),
+               "all": ("memory", "doc", "skill")}
+
+
+def _rank_dir(kind: str) -> Path:
+    return {"memory": DATA_DIR, "doc": DOCS_DIR, "skill": SKILLS_DIR}[kind]
 
 
 def rank_index(scope: str) -> searchrank.Index:
     """The ranked-search index for a scope, rebuilt only when a file in it
     has been added, removed or changed (name, mtime, size). It is derived
     and disposable -- the markdown on disk stays the only source of truth.
-    A file deleted between the glob and the read is skipped, not a 500."""
-    globbed = []
-    if scope in ("memory", "all"):
-        globbed += [("memory", p) for p in sorted(DATA_DIR.glob("*.md"))]
-    if scope in ("docs", "all"):
-        globbed += [("doc", p) for p in sorted(DOCS_DIR.glob("*.md"))]
-    if scope in ("skills", "all"):
-        globbed += [("skill", p) for p in sorted(SKILLS_DIR.glob("*.md"))]
+    A file deleted between the glob and the read is skipped, not a 500.
+    The Units of each kind are built once and shared by every scope that
+    includes it, so `all` costs an Index (document frequencies), not a
+    second copy of the text and the term counts."""
     with _rank_lock:
-        paths, sig = [], []
-        for kind, p in globbed:
-            try:
-                st = p.stat()
-            except FileNotFoundError:
-                continue
-            paths.append((kind, p))
-            sig.append((kind, p.name, st.st_mtime_ns, st.st_size))
-        sig = tuple(sig)
+        units, scope_sig = [], []
+        for kind in _RANK_KINDS[scope]:
+            paths, sig = [], []
+            for p in sorted(_rank_dir(kind).glob("*.md")):
+                try:
+                    st = p.stat()
+                except FileNotFoundError:
+                    continue
+                paths.append(p)
+                sig.append((kind, p.name, st.st_mtime_ns, st.st_size))
+            sig = tuple(sig)
+            cached = _rank_units.get(kind)
+            if not cached or cached[0] != sig:
+                built = []
+                for p in paths:
+                    try:
+                        lines = p.read_text(encoding="utf-8").splitlines()
+                    except FileNotFoundError:
+                        continue
+                    built += searchrank.make_units(kind, p.stem, lines, section_spans(lines))
+                cached = _rank_units[kind] = (sig, built)
+            units += cached[1]
+            scope_sig.append(sig)
+        scope_sig = tuple(scope_sig)
         cached = _rank_cache.get(scope)
-        if cached and cached[0] == sig:
+        if cached and cached[0] == scope_sig:
             return cached[1]
-        units = []
-        for kind, p in paths:
-            try:
-                lines = p.read_text(encoding="utf-8").splitlines()
-            except FileNotFoundError:
-                continue
-            units += searchrank.make_units(kind, p.stem, lines, section_spans(lines))
         index = searchrank.Index(units)
-        _rank_cache[scope] = (sig, index)
+        _rank_cache[scope] = (scope_sig, index)
         return index
 
 
@@ -3393,10 +3404,21 @@ WEB_CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inli
 
 
 class WebFiles(StaticFiles):
+    """index.html names its scripts and styles as /x.js?v=N (bump N when a file
+    changes), so a ?v= asset never changes under that URL and may be cached for
+    good. Everything else, the shell included, is revalidated on each load: the
+    ETag / Last-Modified StaticFiles sends turn that into a 304."""
+
     async def get_response(self, path, scope):
         response = await super().get_response(path, scope)
         response.headers["Content-Security-Policy"] = WEB_CSP
         response.headers["X-Content-Type-Options"] = "nosniff"
+        if response.status_code in (200, 304):
+            query = urllib.parse.parse_qs(scope.get("query_string", b"").decode("latin-1"))
+            if "v" in query and path.endswith((".js", ".css")):
+                response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            else:
+                response.headers["Cache-Control"] = "no-cache"
         return response
 
 

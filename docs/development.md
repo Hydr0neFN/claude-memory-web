@@ -42,6 +42,10 @@ input and are gitignored — they are personal notes, not test data.
 - The static mount must stay the **last** statement in `main.py`. Starlette
   matches routes in declaration order; a mount at `/` added earlier would
   swallow `/memory/*`.
+- Assets named `?v=N` in `web/index.html` are served `immutable` for a year.
+  Change any `web/` script or stylesheet and bump `N` on every tag, or
+  browsers and the CDN keep the old file. The shell and unversioned files
+  revalidate (`no-cache`, ETag).
 - `md.js` is a deliberate subset renderer, not a Markdown library: it escapes
   everything first so no note can become live HTML, has no `_underscore_`
   emphasis (the corpus is full of `snake_case` identifiers), and turns
