@@ -77,11 +77,11 @@ DESCRIPTIONS = {
     "memory_list": "Names of the categories visible to this job.",
     "memory_index": "The visible categories with size, mtime, etag and their '## ' section "
                     "names, to pick a section to read instead of whole files.",
-    "memory_search": "Search the visible categories. mode=and (default): lines containing ALL "
-                     "terms, case-insensitive. mode=rank: sections ranked by BM25 over ANY "
-                     "term. full=true returns each hit's whole section instead of a snippet.",
+    "memory_search": "Search the visible categories. mode=rank (default): sections ranked by BM25 over ANY "
+                     "term. mode=and: lines containing ALL terms, for an exact string. "
+                     "full=true returns each hit's whole section instead of a snippet.",
     "memory_get": "Read a visible category, or one '## ' section of it. outline=true returns "
-                  "only the section names.",
+                  "only the section names and their sizes in bytes.",
 }
 
 INSTRUCTIONS = """\
@@ -352,7 +352,7 @@ class Scoped:
             if args.get("rev"):
                 raise self.ToolError("revisions are not available to this job")
             safe = {"name": cat, "namespace": "memory", "section": args.get("section"),
-                    "outline": bool(args.get("outline"))}
+                    "outline": bool(args.get("outline")), "full": bool(args.get("full"))}
             text = await self.server.call("memory_get", safe, "ds " + rec["job"])
             self.store.note(tid, "read", cat)
             _log("%s job=%s get %r" % (tid, rec["job"], cat))
@@ -372,9 +372,9 @@ class Scoped:
 
         # memory_search
         q = str(args.get("query") or "")
-        mode = args.get("mode") or "and"
+        mode = args.get("mode") or "rank"
         full = 1 if args.get("full") else 0
-        limit = max(1, min(int(args.get("limit") or 20), 100))
+        limit = max(1, min(int(args.get("limit") or 10), 100))
 
         def run(m):
             return self.search_fn(q, limit, full, "memory", m, keep=lambda c: self.visible(rec, c))

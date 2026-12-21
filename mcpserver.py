@@ -28,7 +28,7 @@ import urllib.parse
 from datetime import datetime, timezone
 
 SERVER_NAME = "claude-memory"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.2.0"
 # Newest first. An unknown requested version is answered with the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MCP_USER_AGENT = "claude-memory-mcp/" + SERVER_VERSION
@@ -54,6 +54,7 @@ on every write (it becomes the history entry).
 
 LINE_MAX = 400
 INDEX_CAP = 60000
+READ_CAP = 40000
 PIN_MARKER_RE = re.compile(r"<!--\s*pin:\s*[a-z][a-z0-9-]*\s*-->", re.IGNORECASE)
 ROSTER_DESC_RE = re.compile(
     r"^\s*[-*+]\s+`([^`]+)`\s*(?:—|–|-|:)\s*(.+?)\s*$"
@@ -119,10 +120,9 @@ TOOLS = [
     {
         "name": "memory_search",
         "title": "Search the store",
-        "description": "Search. mode=and (default): lines containing ALL terms, "
-                       "case-insensitive. mode=rank: sections ranked by BM25 over ANY "
-                       "term -- use it when an AND search finds nothing. full=true "
-                       "returns each hit's whole section instead of a snippet. "
+        "description": "Search. mode=rank (default): sections ranked by BM25 over ANY "
+                       "term. mode=and: lines containing ALL terms, for an exact string. "
+                       "full=true returns each hit's whole section instead of a snippet. "
                        "Read a hit with memory_get name=<name> section=<section>.",
         "inputSchema": {
             "type": "object",
@@ -130,9 +130,9 @@ TOOLS = [
                 "query": {"type": "string", "description": "Space-separated terms."},
                 "scope": {"type": "string", "enum": ["memory", "docs", "skills", "all"],
                           "default": "memory"},
-                "mode": {"type": "string", "enum": ["and", "rank"], "default": "and"},
+                "mode": {"type": "string", "enum": ["and", "rank"], "default": "rank"},
                 "full": {"type": "boolean", "default": False},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10},
                 "prefix": PREFIX_PROP,
                 "format": FORMAT_PROP,
             },
@@ -147,13 +147,15 @@ TOOLS = [
                        "line of the result carries the file's etag -- pass it to "
                        "memory_write / memory_delete. `rev` reads an old revision "
                        "(sha from memory_history). outline=true returns only the "
-                       "section names.",
+                       "section names and their sizes in bytes. Files over 40000 "
+                       "characters return an outline unless section or full=true is passed.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "name": NAME_PROP, "namespace": NS_PROP, "section": SECTION_PROP,
                 "rev": {"type": "string", "description": "Git sha (4-40 hex)."},
                 "outline": {"type": "boolean", "default": False},
+                "full": {"type": "boolean", "default": False},
             },
             "required": ["name"],
         },
@@ -262,6 +264,7 @@ TOOLS = [
             "properties": {
                 "name": NAME_PROP, "namespace": NS_PROP,
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 20},
+                "format": FORMAT_PROP,
             },
             "required": ["name"],
         },
@@ -763,16 +766,52 @@ class Server:
             return "skill:" + str(hit["skill"])
         return ""
 
-    def _search_text(self, hits: list, mode: str, full: bool) -> str:
+    def _outline_lines(self, text: str) -> str:
+        if self.section_headers is None:
+            return "\n".join("- " + s["name"] for s in self.sections_of(text))
+        lines = text.splitlines()
+        headers = self.section_headers(lines)
+        out = []
+        for pos, (start, name) in enumerate(headers):
+            end = headers[pos + 1][0] if pos + 1 < len(headers) else len(lines)
+            while end > start + 1 and lines[end - 1].strip() == "":
+                end -= 1
+            nbytes = len("\n".join(lines[start:end]).encode("utf-8"))
+            out.append("- %s (%d bytes)" % (name, nbytes))
+        return "\n".join(out)
+
+    def _search_text(self, hits: list, mode: str, full: bool, limit: int = None) -> str:
         if not hits:
             return "0 hits. Try fewer or other terms, mode=rank, or scope=all."
         lines = ["%d hits (mode=%s)" % (len(hits), mode)]
+        cut_line = (
+            "[cut at %d hits in name order: use mode=rank or prefix=]" % limit
+            if mode == "and" and limit is not None and len(hits) >= limit
+            else None
+        )
         if full:
-            for hit in hits:
-                lines.append("=== %s § %s ===" % (self._hit_target(hit),
-                                                  hit.get("section") or "(top)"))
-                lines.append(str(hit.get("body") or ""))
-                lines.append("")
+            size = len(lines[0])
+            for i, hit in enumerate(hits):
+                block = ["=== %s § %s ===" % (self._hit_target(hit),
+                                              hit.get("section") or "(top)"),
+                         str(hit.get("body") or ""),
+                         ""]
+                block_len = sum(len(s) + 1 for s in block)
+                if size + block_len > READ_CAP:
+                    rest = hits[i:]
+                    names = ", ".join(
+                        "%s § %s" % (self._hit_target(h), h.get("section") or "(top)")
+                        for h in rest
+                    )
+                    lines.append(
+                        "[%d more hits: narrow with prefix= or read name § section] %s"
+                        % (len(rest), names)
+                    )
+                    break
+                lines.extend(block)
+                size += block_len
+            if cut_line:
+                lines.append(cut_line)
             return "\n".join(lines)
         for hit in hits:
             head = "%s § %s :%s" % (self._hit_target(hit),
@@ -785,6 +824,8 @@ class Server:
                 head += "  score %s matched %s" % (
                     hit.get("score"), ",".join(str(m) for m in hit.get("matched") or []))
             lines.append(head + "  " + str(hit.get("snippet") or ""))
+        if cut_line:
+            lines.append(cut_line)
         return _line_cap("\n".join(lines))
 
     # -- edit helpers --------------------------------------------------------
@@ -1065,9 +1106,9 @@ class Server:
             fmt = self._format_arg(args)
             prefix = self._prefix_arg(args)
             query = {"q": args.get("query", ""), "scope": args.get("scope") or "memory",
-                     "mode": args.get("mode") or "and",
+                     "mode": args.get("mode") or "rank",
                      "full": 1 if args.get("full") else 0,
-                     "limit": int(args.get("limit") or 20)}
+                     "limit": int(args.get("limit") or 10)}
             if prefix:
                 query["prefix"] = prefix
             _, _, out = await self.rest("GET", "/memory/search", query, actor=actor)
@@ -1080,7 +1121,7 @@ class Server:
                 hits = json.loads(out.decode("utf-8"))
             if fmt == "json":
                 return out.decode("utf-8")
-            text = self._search_text(hits, query["mode"], bool(query["full"]))
+            text = self._search_text(hits, query["mode"], bool(query["full"]), query["limit"])
             if fell_back and hits:
                 text = "(no line matched every term; ranked OR search instead)\n" + text
             return text
@@ -1097,8 +1138,12 @@ class Server:
             text = out.decode("utf-8")
             etag = unquote_etag(hdrs.get("etag", ""))
             if args.get("outline"):
-                names = [s["name"] for s in self.sections_of(text)]
-                return "etag: %s\nsections:\n%s" % (etag, "\n".join("- " + n for n in names))
+                return "etag: %s\nsections:\n%s" % (etag, self._outline_lines(text))
+            if not args.get("section") and not args.get("full") and len(text) > READ_CAP:
+                return (
+                    "etag: %s\nsections:\n%s\n[file is %d bytes: pass section=, or full=true]"
+                    % (etag, self._outline_lines(text), len(out))
+                )
             head = "etag: %s" % etag
             if args.get("rev"):
                 head += "  (revision %s -- read-only; writes need the current etag)" % args["rev"]
@@ -1205,6 +1250,7 @@ class Server:
             return "deleted." + (" new etag: %s" % new if new else "")
 
         if name == "memory_history":
+            fmt = self._format_arg(args)
             path = self._target(args) + "/history"
             try:
                 _, _, out = await self.rest("GET", path,
@@ -1214,7 +1260,22 @@ class Server:
                 if self._file_missing(exc):
                     raise ToolError(await self._not_found(args, actor))
                 raise
-            return out.decode("utf-8")
+            if fmt == "json":
+                return out.decode("utf-8")
+            revs = json.loads(out.decode("utf-8"))
+            if not revs:
+                return "0 revisions"
+            lines = []
+            for r in revs:
+                b = r.get("bytes")
+                size = "-" if b is None else "%dB" % b
+                lines.append("%s  %s  %s  %s" % (
+                    r.get("short") or str(r.get("sha") or "")[:8],
+                    r.get("date") or "",
+                    size,
+                    r.get("message") or "",
+                ))
+            return _line_cap("\n".join(lines))
 
         if name == "memory_pins":
             fmt = self._format_arg(args)
@@ -1225,7 +1286,8 @@ class Server:
             limit = 40 if limit is None else int(limit)
             if limit < 1 or limit > 200:
                 raise ToolError("limit must be 1-200")
-            _, _, out = await self.rest("GET", "/memory/pins", actor=actor)
+            pin_query = {"prefix": name_filter} if name_filter else None
+            _, _, out = await self.rest("GET", "/memory/pins", pin_query, actor=actor)
             pins = json.loads(out.decode("utf-8"))
             filtered = pins
             if name_filter:
