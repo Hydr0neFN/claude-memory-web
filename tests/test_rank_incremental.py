@@ -149,6 +149,72 @@ def main_test():
     check("initial published Index.df unchanged", dict(prev_all.df), prev_df_snap)
     check("initial published Index.avgdl unchanged", prev_all.avgdl, prev_avgdl_snap)
 
+    # B1: a failed file read during cold build or warm refresh must not corrupt the index
+    for p in list(DATA.glob("*.md")):
+        p.unlink()
+    main._rank_files.clear()
+    main._rank_kind_data.clear()
+    main._rank_cache.clear()
+
+    (DATA / "a.md").write_text("## One\nalpha beta gamma delta\n", encoding="utf-8")
+    (DATA / "b.md").write_text("## Two\ncache storage server backup\n", encoding="utf-8")
+    (DATA / "c.md").write_text("## Three\ntoken search index query\n", encoding="utf-8")
+    (DATA / "d.md").write_bytes(b"## Four\n\xe4\xb8")  # truncated UTF-8
+
+    raised = False
+    try:
+        main.rank_index("memory")
+    except UnicodeDecodeError:
+        raised = True
+    check("cold read error raises UnicodeDecodeError", raised)
+
+    (DATA / "d.md").write_text("## Four\n記憶 搜尋 備份 測試\n", encoding="utf-8")
+    got = main.rank_index("memory")
+    ref = fresh_index("memory")
+    check("cold recovery df", dict(got.df), dict(ref.df))
+    check("cold recovery avgdl", got.avgdl, ref.avgdl)
+    check("cold recovery unit count", len(got.units), len(ref.units))
+    for q in QUERIES:
+        check("cold recovery query %r" % q, hits_of(got, q), hits_of(ref, q))
+
+    # Warm refresh: edit a.md and corrupt d.md in the same refresh
+    old_a = (DATA / "a.md").stat()
+    (DATA / "a.md").write_text(
+        "## One\nalpha beta gamma delta " + " ".join(["fast"] * 30) + "\n",
+        encoding="utf-8",
+    )
+    new_a = (DATA / "a.md").stat()
+    if new_a.st_mtime_ns == old_a.st_mtime_ns and new_a.st_size == old_a.st_size:
+        os.utime(DATA / "a.md", ns=(new_a.st_atime_ns, old_a.st_mtime_ns + 1000))
+    (DATA / "d.md").write_bytes(b"## Four\n\xe4\xb8")
+
+    raised = False
+    try:
+        main.rank_index("memory")
+    except UnicodeDecodeError:
+        raised = True
+    check("warm read error raises UnicodeDecodeError", raised)
+
+    # Recover: fix d.md and verify the index matches a full rebuild
+    (DATA / "d.md").write_text("## Four\n記憶 搜尋 備份 測試 updated\n", encoding="utf-8")
+    got = main.rank_index("memory")
+    ref = fresh_index("memory")
+    check("warm recovery df", dict(got.df), dict(ref.df))
+    check("warm recovery avgdl", got.avgdl, ref.avgdl)
+    check("warm recovery unit count", len(got.units), len(ref.units))
+    for q in QUERIES:
+        check("warm recovery query %r" % q, hits_of(got, q), hits_of(ref, q))
+
+    # Deleting b.md and c.md after recovery must not drift df/avgdl or throw
+    (DATA / "b.md").unlink()
+    (DATA / "c.md").unlink()
+    got = main.rank_index("memory")
+    ref = fresh_index("memory")
+    check("post-recovery delete df", dict(got.df), dict(ref.df))
+    check("post-recovery delete avgdl", got.avgdl, ref.avgdl)
+    for q in QUERIES:
+        check("post-recovery delete query %r" % q, hits_of(got, q), hits_of(ref, q))
+
     print("%d passed, %d failed" % (PASS, FAIL))
     return 1 if FAIL else 0
 

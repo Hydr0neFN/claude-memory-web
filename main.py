@@ -1222,8 +1222,9 @@ def skill_records() -> list:
     return out
 
 
-_pins_files = {}   # name -> (mtime_ns, size, [pin dicts])
+_pins_files = {}   # name -> ((mtime_ns, ctime_ns, size), [pin dicts])
 _pins_lock = threading.Lock()
+_STAT_SETTLE_NS = 20_000_000  # 20 ms: don't cache a signature from the current fs tick
 
 
 def _file_pins(path: Path) -> list:
@@ -1269,10 +1270,11 @@ def scan_pins(prefix: str = "") -> list:
     '<!-- pin: kind -->' comments, plus the legacy prose forms that predate
     them (RETRACTED, CORRECTED, "do not re-litigate/re-offer/re-open").
     Skips fenced code blocks, same as the section scanners. Cached per file
-    by (mtime_ns, size)."""
+    by (mtime_ns, ctime_ns, size)."""
     with _pins_lock:
         out = []
         present = set()
+        now_ns = time.time_ns()
         for path in sorted(DATA_DIR.glob("*.md")):
             name = path.name
             stem = path.stem
@@ -1284,17 +1286,24 @@ def scan_pins(prefix: str = "") -> list:
             except FileNotFoundError:
                 present.discard(name)
                 continue
-            sig = (st.st_mtime_ns, st.st_size)
+            sig = (
+                (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+                if now_ns - st.st_mtime_ns >= _STAT_SETTLE_NS
+                else None
+            )
             cached = _pins_files.get(name)
-            if cached is None or cached[0] != sig[0] or cached[1] != sig[1]:
+            if sig is None or cached is None or cached[0] != sig:
                 try:
                     entries = _file_pins(path)
                 except FileNotFoundError:
                     present.discard(name)
                     continue
-                _pins_files[name] = (sig[0], sig[1], entries)
+                if sig is not None:
+                    _pins_files[name] = (sig, entries)
+                else:
+                    _pins_files.pop(name, None)
             else:
-                entries = cached[2]
+                entries = cached[1]
             out.extend(entries)
         for dead in [k for k in _pins_files if k not in present]:
             _pins_files.pop(dead, None)
@@ -2119,7 +2128,7 @@ def index(request: Request, prefix: str = ""):
     return JSONResponse(out)
 
 
-_rank_files = {}       # (kind, name) -> (mtime_ns, size, [searchrank.Unit])
+_rank_files = {}       # (kind, name) -> ((mtime_ns, ctime_ns, size) | None, [searchrank.Unit])
 _rank_kind_data = {}    # kind -> ([searchrank.Unit], Counter df, int total_length)
 _rank_cache = {}        # scope -> searchrank.Index
 _rank_lock = threading.Lock()   # sync routes run in a threadpool; build once, not per request
@@ -2146,63 +2155,80 @@ def _rank_df_apply(df: Counter, units: list, delta: int) -> int:
 
 def rank_index(scope: str) -> searchrank.Index:
     """The ranked-search index for a scope, updated incrementally per file
-    (mtime_ns, size). It is derived and disposable -- the markdown on disk
+    (mtime_ns, ctime_ns, size). It is derived and disposable -- the markdown on disk
     stays the only source of truth. A file deleted between the glob and the
-    read is skipped, not a 500. The Units of each kind are built once and
-    shared by every scope that includes it; each published Index gets its
-    own copied `df` so a search in another thread never sees a half-updated
-    counter."""
+    read is skipped, not a 500. All changed files are read and parsed before
+    any cached state is mutated, so a read error leaves the index consistent.
+    The Units of each kind are built once and shared by every scope that
+    includes it; each published Index gets its own copied `df` so a search in
+    another thread never sees a half-updated counter."""
     with _rank_lock:
         for kind in _RANK_KINDS[scope]:
+            now_ns = time.time_ns()
             present = {}
             for p in sorted(_rank_dir(kind).glob("*.md")):
                 try:
                     st = p.stat()
                 except FileNotFoundError:
                     continue
-                present[p.name] = (p, st.st_mtime_ns, st.st_size)
+                sig = (
+                    (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+                    if now_ns - st.st_mtime_ns >= _STAT_SETTLE_NS
+                    else None
+                )
+                present[p.name] = (p, sig)
 
             removed = [name for (k, name) in _rank_files if k == kind and name not in present]
             changed = [
-                name for name, (_p, mtime_ns, size) in present.items()
-                if (cached := _rank_files.get((kind, name))) is None
-                or cached[0] != mtime_ns
-                or cached[1] != size
+                name for name, (_p, sig) in present.items()
+                if sig is None
+                or (cached := _rank_files.get((kind, name))) is None
+                or cached[0] != sig
             ]
             if kind in _rank_kind_data and not removed and not changed:
                 continue
+
+            parsed = {}
+            gone = []
+            for name in changed:
+                p, sig = present[name]
+                try:
+                    lines = p.read_text(encoding="utf-8").splitlines()
+                except FileNotFoundError:
+                    gone.append(name)
+                    continue
+                parsed[name] = (
+                    sig,
+                    searchrank.make_units(kind, p.stem, lines, section_spans(lines)),
+                )
 
             if kind in _rank_kind_data:
                 _old_units, df, total_length = _rank_kind_data[kind]
             else:
                 df, total_length = Counter(), 0
 
+            for name in gone:
+                present.pop(name, None)
+                old_entry = _rank_files.pop((kind, name), None)
+                if old_entry is not None:
+                    total_length -= _rank_df_apply(df, old_entry[1], -1)
+
             for name in removed:
                 old_entry = _rank_files.pop((kind, name))
-                total_length -= _rank_df_apply(df, old_entry[2], -1)
+                total_length -= _rank_df_apply(df, old_entry[1], -1)
 
-            for name in changed:
-                p, mtime_ns, size = present[name]
-                try:
-                    lines = p.read_text(encoding="utf-8").splitlines()
-                except FileNotFoundError:
-                    old_entry = _rank_files.pop((kind, name), None)
-                    if old_entry is not None:
-                        total_length -= _rank_df_apply(df, old_entry[2], -1)
-                    present.pop(name, None)
-                    continue
-                new_units = searchrank.make_units(kind, p.stem, lines, section_spans(lines))
+            for name, (sig, new_units) in parsed.items():
                 old_entry = _rank_files.get((kind, name))
                 if old_entry is not None:
-                    total_length -= _rank_df_apply(df, old_entry[2], -1)
+                    total_length -= _rank_df_apply(df, old_entry[1], -1)
                 total_length += _rank_df_apply(df, new_units, 1)
-                _rank_files[(kind, name)] = (mtime_ns, size, new_units)
+                _rank_files[(kind, name)] = (sig, new_units)
 
             units_list = []
             for name in sorted(present):
                 entry = _rank_files.get((kind, name))
                 if entry is not None:
-                    units_list.extend(entry[2])
+                    units_list.extend(entry[1])
             _rank_kind_data[kind] = (units_list, df, total_length)
 
             for sc, kinds in _RANK_KINDS.items():

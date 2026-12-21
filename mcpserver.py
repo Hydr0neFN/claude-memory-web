@@ -772,6 +772,12 @@ class Server:
         lines = text.splitlines()
         headers = self.section_headers(lines)
         out = []
+        top_end = headers[0][0] if headers else len(lines)
+        while top_end > 0 and lines[top_end - 1].strip() == "":
+            top_end -= 1
+        if top_end > 0:
+            nbytes = len("\n".join(lines[:top_end]).encode("utf-8"))
+            out.append("- (top) (%d bytes, full=true only)" % nbytes)
         for pos, (start, name) in enumerate(headers):
             end = headers[pos + 1][0] if pos + 1 < len(headers) else len(lines)
             while end > start + 1 and lines[end - 1].strip() == "":
@@ -791,25 +797,27 @@ class Server:
         )
         if full:
             size = len(lines[0])
-            for i, hit in enumerate(hits):
+            skipped = []
+            for hit in hits:
                 block = ["=== %s § %s ===" % (self._hit_target(hit),
                                               hit.get("section") or "(top)"),
                          str(hit.get("body") or ""),
                          ""]
                 block_len = sum(len(s) + 1 for s in block)
                 if size + block_len > READ_CAP:
-                    rest = hits[i:]
-                    names = ", ".join(
-                        "%s § %s" % (self._hit_target(h), h.get("section") or "(top)")
-                        for h in rest
-                    )
-                    lines.append(
-                        "[%d more hits: narrow with prefix= or read name § section] %s"
-                        % (len(rest), names)
-                    )
-                    break
+                    skipped.append(hit)
+                    continue
                 lines.extend(block)
                 size += block_len
+            if skipped:
+                names = ", ".join(
+                    "%s § %s" % (self._hit_target(h), h.get("section") or "(top)")
+                    for h in skipped
+                )
+                lines.append(
+                    "[%d more hits: narrow with prefix= or read name § section] %s"
+                    % (len(skipped), names)
+                )
             if cut_line:
                 lines.append(cut_line)
             return "\n".join(lines)
@@ -1137,18 +1145,18 @@ class Server:
                 raise
             text = out.decode("utf-8")
             etag = unquote_etag(hdrs.get("etag", ""))
-            if args.get("outline"):
-                return "etag: %s\nsections:\n%s" % (etag, self._outline_lines(text))
-            if not args.get("section") and not args.get("full") and len(text) > READ_CAP:
-                return (
-                    "etag: %s\nsections:\n%s\n[file is %d bytes: pass section=, or full=true]"
-                    % (etag, self._outline_lines(text), len(out))
-                )
             head = "etag: %s" % etag
             if args.get("rev"):
                 head += "  (revision %s -- read-only; writes need the current etag)" % args["rev"]
-            elif args.get("section"):
+            elif args.get("section") and not args.get("outline"):
                 head += "  (whole-file etag; valid for a write to any section)"
+            if args.get("outline"):
+                return "%s\nsections:\n%s" % (head, self._outline_lines(text))
+            if not args.get("section") and not args.get("full") and len(text) > READ_CAP:
+                return (
+                    "%s\nsections:\n%s\n[file is %d bytes: pass section=, or full=true]"
+                    % (head, self._outline_lines(text), len(out))
+                )
             return head + "\n\n" + text
 
         if name == "memory_write":
