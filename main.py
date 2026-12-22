@@ -25,6 +25,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -599,12 +600,13 @@ def require_precondition(path: Path, request: Request) -> None:
 # --------------------------------------------------------------------------
 
 
-def git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+def git(*args: str, check: bool = True, input: str = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         ("git",) + args,
         cwd=str(DATA_DIR),
         capture_output=True,
         text=True,
+        input=input,
         check=check,
         timeout=30,
     )
@@ -1220,47 +1222,92 @@ def skill_records() -> list:
     return out
 
 
-def scan_pins() -> list:
+_pins_files = {}   # name -> ((mtime_ns, ctime_ns, size), [pin dicts])
+_pins_lock = threading.Lock()
+_STAT_SETTLE_NS = 20_000_000  # 20 ms: don't cache a signature from the current fs tick
+
+
+def _file_pins(path: Path) -> list:
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    mask = fence_mask(lines)
+    file_out = []
+    for i, line in enumerate(lines):
+        if mask[i]:
+            continue
+        m = PIN_MARKER_RE.search(line)
+        if m:
+            kind = m.group(1).lower()
+            claim_idx = claim_line_for_marker(lines, i, mask)
+            file_out.append(
+                {
+                    "category": path.stem,
+                    "section": section_at(lines, claim_idx),
+                    "line": claim_idx + 1,
+                    "kind": kind,
+                    "text": lines[claim_idx].strip(),
+                }
+            )
+            continue
+        lm = LEGACY_PIN_RE.search(line)
+        if lm:
+            phrase = (lm.group(1) or lm.group(2)).lower()
+            file_out.append(
+                {
+                    "category": path.stem,
+                    "section": section_at(lines, i),
+                    "line": i + 1,
+                    "kind": LEGACY_PIN_KIND.get(phrase, phrase.replace(" ", "-")),
+                    "text": line.strip(),
+                    "legacy": True,
+                }
+            )
+    return file_out
+
+
+def scan_pins(prefix: str = "") -> list:
     """Every retraction/decision marker across /memory: explicit
     '<!-- pin: kind -->' comments, plus the legacy prose forms that predate
     them (RETRACTED, CORRECTED, "do not re-litigate/re-offer/re-open").
-    Skips fenced code blocks, same as the section scanners."""
-    out = []
-    for path in sorted(DATA_DIR.glob("*.md")):
-        text = path.read_text(encoding="utf-8")
-        lines = text.splitlines()
-        mask = fence_mask(lines)
-        for i, line in enumerate(lines):
-            if mask[i]:
+    Skips fenced code blocks, same as the section scanners. Cached per file
+    by (mtime_ns, ctime_ns, size)."""
+    with _pins_lock:
+        out = []
+        present = set()
+        now_ns = time.time_ns()
+        for path in sorted(DATA_DIR.glob("*.md")):
+            name = path.name
+            stem = path.stem
+            present.add(name)
+            if prefix and not (stem == prefix or stem.startswith(prefix)):
                 continue
-            m = PIN_MARKER_RE.search(line)
-            if m:
-                kind = m.group(1).lower()
-                claim_idx = claim_line_for_marker(lines, i, mask)
-                out.append(
-                    {
-                        "category": path.stem,
-                        "section": section_at(lines, claim_idx),
-                        "line": claim_idx + 1,
-                        "kind": kind,
-                        "text": lines[claim_idx].strip(),
-                    }
-                )
+            try:
+                st = path.stat()
+            except FileNotFoundError:
+                present.discard(name)
                 continue
-            lm = LEGACY_PIN_RE.search(line)
-            if lm:
-                phrase = (lm.group(1) or lm.group(2)).lower()
-                out.append(
-                    {
-                        "category": path.stem,
-                        "section": section_at(lines, i),
-                        "line": i + 1,
-                        "kind": LEGACY_PIN_KIND.get(phrase, phrase.replace(" ", "-")),
-                        "text": line.strip(),
-                        "legacy": True,
-                    }
-                )
-    return out
+            sig = (
+                (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+                if now_ns - st.st_mtime_ns >= _STAT_SETTLE_NS
+                else None
+            )
+            cached = _pins_files.get(name)
+            if sig is None or cached is None or cached[0] != sig:
+                try:
+                    entries = _file_pins(path)
+                except FileNotFoundError:
+                    present.discard(name)
+                    continue
+                if sig is not None:
+                    _pins_files[name] = (sig, entries)
+                else:
+                    _pins_files.pop(name, None)
+            else:
+                entries = cached[1]
+            out.extend(entries)
+        for dead in [k for k in _pins_files if k not in present]:
+            _pins_files.pop(dead, None)
+        return out
 
 
 def claim_line_for_marker(lines: list, i: int, mask: list) -> int:
@@ -2081,8 +2128,9 @@ def index(request: Request, prefix: str = ""):
     return JSONResponse(out)
 
 
-_rank_units = {}   # kind -> (signature of the files it was built from, [searchrank.Unit])
-_rank_cache = {}   # scope -> (signature of its kinds, searchrank.Index)
+_rank_files = {}       # (kind, name) -> ((mtime_ns, ctime_ns, size) | None, [searchrank.Unit])
+_rank_kind_data = {}    # kind -> ([searchrank.Unit], Counter df, int total_length)
+_rank_cache = {}        # scope -> searchrank.Index
 _rank_lock = threading.Lock()   # sync routes run in a threadpool; build once, not per request
 _RANK_KINDS = {"memory": ("memory",), "docs": ("doc",), "skills": ("skill",),
                "all": ("memory", "doc", "skill")}
@@ -2092,44 +2140,114 @@ def _rank_dir(kind: str) -> Path:
     return {"memory": DATA_DIR, "doc": DOCS_DIR, "skill": SKILLS_DIR}[kind]
 
 
+def _rank_df_apply(df: Counter, units: list, delta: int) -> int:
+    total = 0
+    for u in units:
+        total += u.length
+        for tok in u.tf:
+            nxt = df.get(tok, 0) + delta
+            if nxt:
+                df[tok] = nxt
+            else:
+                df.pop(tok, None)
+    return total
+
+
 def rank_index(scope: str) -> searchrank.Index:
-    """The ranked-search index for a scope, rebuilt only when a file in it
-    has been added, removed or changed (name, mtime, size). It is derived
-    and disposable -- the markdown on disk stays the only source of truth.
-    A file deleted between the glob and the read is skipped, not a 500.
+    """The ranked-search index for a scope, updated incrementally per file
+    (mtime_ns, ctime_ns, size). It is derived and disposable -- the markdown on disk
+    stays the only source of truth. A file deleted between the glob and the
+    read is skipped, not a 500. All changed files are read and parsed before
+    any cached state is mutated, so a read error leaves the index consistent.
     The Units of each kind are built once and shared by every scope that
-    includes it, so `all` costs an Index (document frequencies), not a
-    second copy of the text and the term counts."""
+    includes it; each published Index gets its own copied `df` so a search in
+    another thread never sees a half-updated counter."""
     with _rank_lock:
-        units, scope_sig = [], []
         for kind in _RANK_KINDS[scope]:
-            paths, sig = [], []
+            now_ns = time.time_ns()
+            present = {}
             for p in sorted(_rank_dir(kind).glob("*.md")):
                 try:
                     st = p.stat()
                 except FileNotFoundError:
                     continue
-                paths.append(p)
-                sig.append((kind, p.name, st.st_mtime_ns, st.st_size))
-            sig = tuple(sig)
-            cached = _rank_units.get(kind)
-            if not cached or cached[0] != sig:
-                built = []
-                for p in paths:
-                    try:
-                        lines = p.read_text(encoding="utf-8").splitlines()
-                    except FileNotFoundError:
-                        continue
-                    built += searchrank.make_units(kind, p.stem, lines, section_spans(lines))
-                cached = _rank_units[kind] = (sig, built)
-            units += cached[1]
-            scope_sig.append(sig)
-        scope_sig = tuple(scope_sig)
+                sig = (
+                    (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+                    if now_ns - st.st_mtime_ns >= _STAT_SETTLE_NS
+                    else None
+                )
+                present[p.name] = (p, sig)
+
+            removed = [name for (k, name) in _rank_files if k == kind and name not in present]
+            changed = [
+                name for name, (_p, sig) in present.items()
+                if sig is None
+                or (cached := _rank_files.get((kind, name))) is None
+                or cached[0] != sig
+            ]
+            if kind in _rank_kind_data and not removed and not changed:
+                continue
+
+            parsed = {}
+            gone = []
+            for name in changed:
+                p, sig = present[name]
+                try:
+                    lines = p.read_text(encoding="utf-8").splitlines()
+                except FileNotFoundError:
+                    gone.append(name)
+                    continue
+                parsed[name] = (
+                    sig,
+                    searchrank.make_units(kind, p.stem, lines, section_spans(lines)),
+                )
+
+            if kind in _rank_kind_data:
+                _old_units, df, total_length = _rank_kind_data[kind]
+            else:
+                df, total_length = Counter(), 0
+
+            for name in gone:
+                present.pop(name, None)
+                old_entry = _rank_files.pop((kind, name), None)
+                if old_entry is not None:
+                    total_length -= _rank_df_apply(df, old_entry[1], -1)
+
+            for name in removed:
+                old_entry = _rank_files.pop((kind, name))
+                total_length -= _rank_df_apply(df, old_entry[1], -1)
+
+            for name, (sig, new_units) in parsed.items():
+                old_entry = _rank_files.get((kind, name))
+                if old_entry is not None:
+                    total_length -= _rank_df_apply(df, old_entry[1], -1)
+                total_length += _rank_df_apply(df, new_units, 1)
+                _rank_files[(kind, name)] = (sig, new_units)
+
+            units_list = []
+            for name in sorted(present):
+                entry = _rank_files.get((kind, name))
+                if entry is not None:
+                    units_list.extend(entry[1])
+            _rank_kind_data[kind] = (units_list, df, total_length)
+
+            for sc, kinds in _RANK_KINDS.items():
+                if kind in kinds:
+                    _rank_cache.pop(sc, None)
+
         cached = _rank_cache.get(scope)
-        if cached and cached[0] == scope_sig:
-            return cached[1]
-        index = searchrank.Index(units)
-        _rank_cache[scope] = (scope_sig, index)
+        if cached is not None:
+            return cached
+        units = []
+        df = Counter()
+        total_length = 0
+        for kind in _RANK_KINDS[scope]:
+            k_units, k_df, k_total = _rank_kind_data[kind]
+            units.extend(k_units)
+            df.update(k_df)
+            total_length += k_total
+        index = searchrank.Index(units, df=df, total_length=total_length)
+        _rank_cache[scope] = index
         return index
 
 
@@ -2247,12 +2365,15 @@ def do_search(q: str, limit: int, full: int, scope: str, mode: str, keep=None) -
 
 
 @app.get("/memory/pins")
-def pins(request: Request):
+def pins(request: Request, count: int = 0, prefix: str = ""):
     """Machine-readable retraction/decision markers across the whole store.
     Declared above /memory/{category} so 'pins' is never parsed as a
     category name."""
     check_auth(request)
-    return JSONResponse(scan_pins())
+    result = scan_pins(prefix=prefix)
+    if count:
+        return JSONResponse({"count": len(result)})
+    return JSONResponse(result)
 
 
 def history_of(rel: str, path: Path, limit: int) -> list:
@@ -2267,16 +2388,28 @@ def history_of(rel: str, path: Path, limit: int) -> list:
     except subprocess.CalledProcessError:
         raise HTTPException(status_code=500, detail="git log failed")
 
-    out = []
+    rows = []
     for line in log.stdout.splitlines():
         sha, date, subject = (line.split("\x1f", 2) + ["", ""])[:3]
-        size = git("cat-file", "-s", "%s:%s" % (sha, rel), check=False)
+        rows.append((sha, date, subject))
+
+    sizes = []
+    if rows:
+        spec = "".join("%s:%s\n" % (sha, rel) for sha, _date, _subject in rows)
+        size_res = git("cat-file", "--batch-check=%(objectsize)", input=spec, check=False)
+        batch_lines = size_res.stdout.splitlines() if size_res.returncode == 0 else []
+        for i in range(len(rows)):
+            sline = batch_lines[i].strip() if i < len(batch_lines) else ""
+            sizes.append(int(sline) if sline.isdigit() else None)
+
+    out = []
+    for (sha, date, subject), nbytes in zip(rows, sizes):
         out.append(
             {
                 "sha": sha,
                 "short": sha[:8],
                 "date": date,
-                "bytes": int(size.stdout.strip()) if size.returncode == 0 else None,
+                "bytes": nbytes,
                 "message": subject,
             }
         )

@@ -18,12 +18,15 @@ rank-mode queries still miss on genuine paraphrase, not on vocabulary.
 """
 import math
 import re
+import sys
 from collections import Counter, namedtuple
 
 K1 = 1.2
 B = 0.75
 HEADING_WEIGHT = 3   # a term in the '## ' heading counts as this many body occurrences
 NAME_WEIGHT = 2      # ...and a term in the category/doc name (split on '-')
+STEM_CACHE_LIMIT = 100_000
+_stem_cache = {}
 
 CJK = "\u3400-\u9fff\uf900-\ufaff"   # CJK unified ideographs + ext. A + compatibility
 KANA_HANGUL = "\u3040-\u30ff\uac00-\ud7af"
@@ -41,21 +44,29 @@ def stem(word: str) -> str:
     the text, so an imperfect stem only ever costs a missed conflation --
     the exact word always still matches itself. Words with digits (rpi4,
     sha256) and words of three letters or fewer are left alone."""
+    cached = _stem_cache.get(word)
+    if cached is not None:
+        return cached
+    raw = word
     if len(word) <= 3 or not word.isalpha():
-        return word
-    if word.endswith("ies") and len(word) > 4:
-        word = word[:-3] + "y"
-    elif word.endswith(("sses", "xes", "zes", "ches", "shes")):
-        word = word[:-2]
-    elif word.endswith("s") and not word.endswith(("ss", "us", "is")):
-        word = word[:-1]
-    if word.endswith("ing") and len(word) > 5:
-        word = word[:-3]
-    elif word.endswith("ed") and not word.endswith("eed") and len(word) > 4:
-        word = word[:-2]
-    if word.endswith("e") and len(word) > 3:
-        word = word[:-1]
-    return word
+        res = sys.intern(word)
+    else:
+        if word.endswith("ies") and len(word) > 4:
+            word = word[:-3] + "y"
+        elif word.endswith(("sses", "xes", "zes", "ches", "shes")):
+            word = word[:-2]
+        elif word.endswith("s") and not word.endswith(("ss", "us", "is")):
+            word = word[:-1]
+        if word.endswith("ing") and len(word) > 5:
+            word = word[:-3]
+        elif word.endswith("ed") and not word.endswith("eed") and len(word) > 4:
+            word = word[:-2]
+        if word.endswith("e") and len(word) > 3:
+            word = word[:-1]
+        res = sys.intern(word)
+    if len(_stem_cache) < STEM_CACHE_LIMIT:
+        _stem_cache[raw] = res
+    return res
 
 
 def tokenize(text: str) -> list:
@@ -68,9 +79,9 @@ def tokenize(text: str) -> list:
     for run in WORD_RE.findall(text.lower()):
         if CJK_RE.match(run):
             if len(run) == 1:
-                out.append(run)
+                out.append(sys.intern(run))
             else:
-                out.extend(run[i : i + 2] for i in range(len(run) - 1))
+                out.extend(sys.intern(run[i : i + 2]) for i in range(len(run) - 1))
         else:
             out.append(stem(run))
     return out
@@ -106,12 +117,18 @@ def make_units(kind: str, name: str, lines: list, spans: list) -> list:
 
 
 class Index:
-    def __init__(self, units: list):
+    def __init__(self, units: list, df: Counter = None, total_length: int = None):
         self.units = units
-        self.df = Counter()
-        for u in units:
-            self.df.update(u.tf.keys())
-        self.avgdl = sum(u.length for u in units) / len(units) if units else 0.0
+        if df is None:
+            self.df = Counter()
+            for u in units:
+                self.df.update(u.tf.keys())
+        else:
+            self.df = df
+        if total_length is None:
+            total_length = sum(u.length for u in units)
+        self.total_length = total_length
+        self.avgdl = total_length / len(units) if units else 0.0
 
     def idf(self, tok: str) -> float:
         n = len(self.units)

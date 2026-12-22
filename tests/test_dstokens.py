@@ -284,8 +284,11 @@ err, txt = tool("memory_search", {"query": "x", "scope": "docs"})
 check("search scope=docs refused", err)
 err, txt = tool("memory_search", {"query": "x", "scope": "all"})
 check("search scope=all refused", err)
-err, txt = tool("memory_search", {"query": "a b"})
+err, txt = tool("memory_search", {"query": "a b", "mode": "and"})
 check("search falls back to rank on filtered emptiness", txt.startswith("(no line matched"))
+s_tool = next(t for t in listed if t["name"] == "memory_search")
+check("scoped memory_search description agrees with rank default",
+      "mode=rank (default)" in s_tool["description"])
 
 a = st3.get(pub["id"])["audit"]
 check("audit counts reads", a["read"].get("protocol", 0) >= 2)

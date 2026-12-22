@@ -133,7 +133,7 @@ err, text = tool(TOKEN, "memory_get", name="protocol", section="Endpoint")
 check("get section ok", err, False)
 check("get returns etag line", text.startswith("etag: "))
 err, text = tool(TOKEN, "memory_get", name="protocol", outline=True)
-check("outline lists sections", "sections:" in text and "- Endpoint" in text)
+check("outline lists sections", "sections:" in text and "- Endpoint (" in text and "bytes)" in text)
 err, text = tool(TOKEN, "memory_search", query="Bearer token")
 check("search ok", err, False)
 err, text = tool(TOKEN, "memory_list")
@@ -230,7 +230,7 @@ try:
     rest_put("zz-mcp11-doc", "# doc\n\n## A\nzzneedle doc\n", "docs")
 
     st, _, out = rpc(TOKEN, "initialize", {"protocolVersion": "2025-06-18"})
-    check("initialize reports 1.1.0", out["result"]["serverInfo"]["version"], "1.1.0")
+    check("initialize reports 1.2.0", out["result"]["serverInfo"]["version"], "1.2.0")
     check("instructions name memory_edit", "memory_edit" in out["result"]["instructions"])
     st, _, out = rpc(TOKEN, "tools/list")
     tools = [t["name"] for t in out["result"]["tools"]]
@@ -277,10 +277,40 @@ try:
     check("pins empty sentence", text,
           "0 pins match. memory_pins without arguments shows the counts per category.")
 
+    # pins ?count=1 matches len(full list) before and after an edit, and ?prefix= filters
+    _, _, p_full = req("GET", "/memory/pins", headers={"Authorization": "Bearer " + TOKEN})
+    _, _, p_cnt = req("GET", "/memory/pins?count=1", headers={"Authorization": "Bearer " + TOKEN})
+    check("pins count matches full list before edit",
+          json.loads(p_cnt)["count"], len(json.loads(p_full)))
+    rest_put("zz-mcp11-pins",
+             "# pins\n\n## Decisions\nuse alpha <!-- pin: decided -->\n"
+             "do not use beta <!-- pin: corrected -->\n"
+             "keep gamma <!-- pin: decided -->\n")
+    _, _, p_full2 = req("GET", "/memory/pins", headers={"Authorization": "Bearer " + TOKEN})
+    _, _, p_cnt2 = req("GET", "/memory/pins?count=1", headers={"Authorization": "Bearer " + TOKEN})
+    check("pins count matches full list after edit",
+          json.loads(p_cnt2)["count"], len(json.loads(p_full2)))
+    check("pins count increased by 1",
+          json.loads(p_cnt2)["count"], json.loads(p_cnt)["count"] + 1)
+    _, _, p_pref = req("GET", "/memory/pins?prefix=zz-mcp11-pins",
+                       headers={"Authorization": "Bearer " + TOKEN})
+    check("pins prefix returns only matching category",
+          len(json.loads(p_pref)) == 3
+          and all(p["category"] == "zz-mcp11-pins" for p in json.loads(p_pref)))
+    rest_put("zz-mcp11-pins",
+             "# pins\n\n## Decisions\nuse alpha <!-- pin: decided -->\n"
+             "do not use beta <!-- pin: corrected -->\n")
+
     # -- search --------------------------------------------------------------
     err, text = tool(TOKEN, "memory_search", query="zzneedle alpha")
+    check("search defaults to rank", text.splitlines()[0].endswith("(mode=rank)")
+          and "zz-mcp11-alpha § One :" in text)
+    err, text = tool(TOKEN, "memory_search", query="zzneedle alpha", mode="and")
     check("search AND text", text.startswith("1 hits (mode=and)")
           and "zz-mcp11-alpha § One :" in text)
+    err, text = tool(TOKEN, "memory_search", query="zzneedle", mode="and", limit=1)
+    check("search AND cut notice when hitting limit",
+          "[cut at 1 hits in name order: use mode=rank or prefix=]" in text)
     err, text = tool(TOKEN, "memory_search", query="zzneedle", mode="rank")
     check("search rank text", "(mode=rank)" in text and " score " in text
           and " matched zzneedle" in text)
@@ -291,13 +321,46 @@ try:
                      prefix="zz-mcp11-fixture")
     check("search prefix filter",
           "zz-mcp11-fixture" in text and "zz-mcp11-alpha" not in text)
-    err, text = tool(TOKEN, "memory_search", query="zzneedle nomatchterm")
+    err, text = tool(TOKEN, "memory_search", query="zzneedle nomatchterm", mode="and")
     check("search AND falls back to rank",
           text.startswith("(no line matched every term; ranked OR search instead)")
           and "(mode=rank)" in text)
     err, text = tool(TOKEN, "memory_search", query="zzzznotaterm")
     check("search zero sentence", text,
           "0 hits. Try fewer or other terms, mode=rank, or scope=all.")
+
+    # -- F5: size caps on memory_get and memory_search full=true -------------
+    head_39 = "# big\n\n## Big\n"
+    rest_put("zz-mcp11-doc", head_39 + "a" * (39999 - len(head_39)), "docs")
+    err, text = tool(TOKEN, "memory_get", name="zz-mcp11-doc", namespace="docs")
+    check("get 39999 chars returns whole body",
+          not err and "pass section=, or full=true" not in text and "etag: " in text)
+    head_40 = "# big\n\n## Big\n"
+    body_40 = head_40 + "b" * (40001 - len(head_40))
+    rest_put("zz-mcp11-doc", body_40, "docs")
+    err, text = tool(TOKEN, "memory_get", name="zz-mcp11-doc", namespace="docs")
+    check("get 40001 chars returns outline and notice",
+          not err and "etag: " in text and "- Big (" in text and "bytes)" in text
+          and "[file is 40001 bytes: pass section=, or full=true]" in text)
+    err, text = tool(TOKEN, "memory_get", name="zz-mcp11-doc", namespace="docs", full=True)
+    check("get 40001 chars with full=true returns whole body",
+          not err and "pass section=, or full=true" not in text and len(text) > 40000)
+    # Restore zz-mcp11-doc for subsequent tests
+    rest_put("zz-mcp11-doc", "# doc\n\n## A\nzzneedle doc\n", "docs")
+
+    # search full=true cap at 40,000 chars
+    cap_srv = mcpserver.Server(None, "", lambda _t: [], "test",
+                               section_headers=lambda lines: [])
+    big_hits = [
+        {"category": "cat-a", "section": "One", "body": "x" * 25000},
+        {"category": "cat-b", "section": "Two", "body": "y" * 25000},
+    ]
+    capped_search = cap_srv._search_text(big_hits, "rank", True, 10)
+    check("search full stops before 40000 chars with notice",
+          "=== cat-a § One ===" in capped_search
+          and "=== cat-b § Two ===" not in capped_search
+          and "[1 more hits: narrow with prefix= or read name § section]" in capped_search
+          and "cat-b § Two" in capped_search)
 
     # -- memory_edit: replace ------------------------------------------------
     err, text = tool(TOKEN, "memory_edit", name="zz-mcp11-alpha",

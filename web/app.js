@@ -1734,8 +1734,8 @@
   }
 
   function loadPinsCount() {
-    return apiJSON('/memory/pins').then(function (list) {
-      updatePinsBadge(list.length);
+    return apiJSON('/memory/pins?count=1').then(function (r) {
+      updatePinsBadge(r.count);
     }).catch(function () { /* topbar count is a bonus, not load-bearing */ });
   }
 
