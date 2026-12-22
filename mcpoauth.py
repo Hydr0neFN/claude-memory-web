@@ -41,12 +41,12 @@ import json
 import os
 import re
 import secrets
-import tempfile
 import threading
 import time
 import urllib.parse
-from datetime import datetime, timezone
 from pathlib import Path
+
+from storeio import hash_secret, now_iso, save_json
 
 ACCESS_PREFIX = "mcpa_"
 REFRESH_PREFIX = "mcpr_"
@@ -90,14 +90,6 @@ class OAuthError(Exception):
 def store_path() -> Path:
     return Path(os.environ.get("MEMORY_OAUTH_FILE")
                 or (Path(__file__).resolve().parent / "mcpoauth.json"))
-
-
-def now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def hash_secret(secret: str) -> str:
-    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 
 
 def redirect_allowed(uri: str) -> bool:
@@ -196,20 +188,7 @@ class Store:
         return self._data
 
     def _save(self, data: dict) -> None:
-        fd, tmp = tempfile.mkstemp(dir=str(self.path.parent),
-                                   prefix=self.path.name + ".", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-                json.dump(data, fh, indent=2, sort_keys=True)
-                fh.write("\n")
-            os.replace(tmp, str(self.path))
-        except Exception:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-        os.chmod(str(self.path), 0o600)
+        save_json(self.path, data)
         self._raw = None
 
     # -- registration (RFC 7591) -------------------------------------------

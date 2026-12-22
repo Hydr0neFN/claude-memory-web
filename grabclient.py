@@ -78,8 +78,18 @@ class Grabber:
             "Content-Type": "application/json",
             "User-Agent": USER_AGENT,
         })
-        with _OPENER.open(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", "replace"))
+        try:
+            with _OPENER.open(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as exc:
+            exc.close()     # it holds the socket; only the status is used
+            raise
+
+    @staticmethod
+    def _timed_out(exc: Exception) -> bool:
+        """urllib wraps a connect timeout in URLError and leaves a read timeout bare."""
+        return isinstance(exc, TimeoutError) or \
+            isinstance(getattr(exc, "reason", None), TimeoutError)
 
     @staticmethod
     def classify(health) -> tuple:
@@ -95,15 +105,15 @@ class Grabber:
             return "busy", "fw13 LLM not available (rush mode or stopped)"
         return "ready", ""
 
-    @staticmethod
-    def _failure(exc: Exception) -> tuple:
+    @classmethod
+    def _failure(cls, exc: Exception) -> tuple:
         if isinstance(exc, urllib.error.HTTPError):
             if exc.code in (401, 403):
                 return "down", "fw13 gate refused the grab key"
             return ("busy" if exc.code in (429, 503) else "down"), "HTTP %d" % exc.code
         if isinstance(exc, PermissionError):
             return "down", str(exc)
-        if isinstance(exc, TimeoutError):
+        if cls._timed_out(exc):
             return "down", "fw13 did not answer in time"
         if isinstance(exc, (OSError, EOFError)):
             return "down", "fw13 unreachable (%s)" % exc.__class__.__name__
@@ -164,7 +174,7 @@ class Grabber:
             return None, self.why
         except Exception as exc:
             state, why = self._failure(exc)
-            if isinstance(exc, TimeoutError):
+            if self._timed_out(exc):
                 state, why = "busy", "grab took longer than %.0f s" % self.budget_s
             if self._shared(exc):
                 self._set(state, why)

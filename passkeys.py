@@ -52,16 +52,16 @@ import json
 import os
 import re
 import secrets
-import tempfile
 import threading
 import time
 import urllib.parse
-from datetime import datetime, timezone
 from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
+
+from storeio import now_iso, save_json
 
 # COSE algorithm identifiers, in the order register/options offers them.
 ES256, RS256, EDDSA = -7, -257, -8
@@ -119,10 +119,6 @@ class ConfigError(Exception):
 def store_path() -> Path:
     return Path(os.environ.get("MEMORY_PASSKEY_FILE")
                 or (Path(__file__).resolve().parent / "passkeys.json"))
-
-
-def now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def b64u(data: bytes) -> str:
@@ -598,23 +594,9 @@ class PasskeyStore:
         return [r for r in data.get("passkeys", []) if isinstance(r, dict)]
 
     def _save_locked(self, data: dict) -> None:
-        # mkstemp: a unique name, created 0600. See apikeys.KeyStore._save_locked.
         try:
-            fd, tmp = tempfile.mkstemp(dir=str(self.path.parent),
-                                       prefix=self.path.name + ".", suffix=".tmp")
+            save_json(self.path, data)
         except OSError as exc:
-            raise StoreError("cannot write %s: %s" % (self.path, exc))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-                json.dump(data, fh, indent=2, sort_keys=True)
-                fh.write("\n")
-            os.replace(tmp, str(self.path))
-            os.chmod(str(self.path), 0o600)
-        except OSError as exc:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
             raise StoreError("cannot write %s: %s" % (self.path, exc))
         finally:
             self._raw = None   # force a re-read; trust the disk, not this dict

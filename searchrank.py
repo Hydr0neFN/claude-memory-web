@@ -130,9 +130,8 @@ class Index:
         self.total_length = total_length
         self.avgdl = total_length / len(units) if units else 0.0
 
-    def idf(self, tok: str) -> float:
+    def _idf(self, df: int) -> float:
         n = len(self.units)
-        df = self.df.get(tok, 0)
         return math.log(1 + (n - df + 0.5) / (df + 0.5))
 
     def search(self, q: str, limit: int) -> list:
@@ -149,12 +148,26 @@ class Index:
         if not terms or not self.units:
             return []
         qtoks = set().union(*(toks for _t, toks in terms))
-        idf = {tok: self.idf(tok) for tok in qtoks}
+        # A lone CJK character is indexed on its own only when the text has it
+        # alone; inside a longer run it exists in bigrams. As a query it
+        # therefore stands for itself plus every bigram that holds it.
+        lone = {tok: {t for t in self.df if tok in t}
+                for tok in qtoks if len(tok) == 1 and CJK_RE.match(tok)}
+
+        def tf(u, tok):
+            if tok in lone:
+                return sum(u.tf[t] for t in lone[tok] & u.tf.keys())
+            return u.tf.get(tok, 0)
+
+        idf = {tok: self._idf(sum(1 for u in self.units if tf(u, tok)) if tok in lone
+                              else self.df.get(tok, 0))
+               for tok in qtoks}
+        shown = qtoks.union(*lone.values())
         scored = []
         for u in self.units:
             score = 0.0
             for tok in qtoks:
-                f = u.tf.get(tok)
+                f = tf(u, tok)
                 if f:
                     norm = K1 * (1 - B + B * u.length / self.avgdl)
                     score += idf[tok] * f * (K1 + 1) / (f + norm)
@@ -166,12 +179,12 @@ class Index:
             # so a partial phrase still earns partial credit. OR semantics end
             # the zero-hit cliff; coverage keeps a section that matches every
             # term above one that repeats a single term a lot.
-            covered = [sum(tok in u.tf for tok in toks) / len(toks) for _t, toks in terms]
+            covered = [sum(tf(u, tok) > 0 for tok in toks) / len(toks) for _t, toks in terms]
             matched = [t for (t, _toks), c in zip(terms, covered) if c == 1]
             score *= 0.5 + 0.5 * sum(covered) / len(terms)
             scored.append((score, u, matched))
         scored.sort(key=lambda s: -s[0])
-        return [Hit(u, score, matched, best_line(u, qtoks)) for score, u, matched in scored[:limit]]
+        return [Hit(u, score, matched, best_line(u, shown)) for score, u, matched in scored[:limit]]
 
 
 def best_line(u: Unit, qtoks: set) -> int:

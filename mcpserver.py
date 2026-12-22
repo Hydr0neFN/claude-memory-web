@@ -27,8 +27,11 @@ import re
 import urllib.parse
 from datetime import datetime, timezone
 
+import vaultlint
+from mdsections import find_section_bounds, section_at, section_headers, section_spans
+
 SERVER_NAME = "claude-memory"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.3.0"
 # Newest first. An unknown requested version is answered with the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MCP_USER_AGENT = "claude-memory-mcp/" + SERVER_VERSION
@@ -43,10 +46,12 @@ the rules for this store; follow them.
 
 Reading: memory_search first. Then memory_get with `section`, not the whole
 file. memory_index gives one line per category; add `prefix` to list the
-sections of one branch. memory_recent shows what changed lately.
+sections of one branch. memory_get_many reads several sections in one call.
+memory_recent shows what changed lately.
 
 Writing: for a change of a few lines use memory_edit (replace one exact text,
-or append lines to a section); it needs no etag. memory_write replaces a whole
+or append lines to a section; pass `edits` for several changes to one file); it
+needs no etag. memory_write replaces a whole
 section or file and does NOT merge: memory_get first and pass its etag; a stale
 etag fails with 409, then re-read and merge, never guess. Pass a short `note`
 on every write (it becomes the history entry).
@@ -55,6 +60,15 @@ on every write (it becomes the history entry).
 LINE_MAX = 400
 INDEX_CAP = 60000
 READ_CAP = 40000
+GET_MANY_MAX = 20
+EDITS_MAX = 50
+# memory_edit / memory_write name lines elsewhere that hold SIMILAR_SHARE of the
+# distinct words of a line just added; shorter lines match too much by chance.
+SIMILAR_WORD_RE = re.compile(r"[^\W_][\w.-]{2,}")
+SIMILAR_CHARS = 240      # a search snippet shows this much of a line
+SIMILAR_MIN_WORDS = 8
+SIMILAR_MAX_LINES = 3    # the longest ones; each costs one search
+SIMILAR_SHARE = 0.6
 PIN_MARKER_RE = re.compile(r"<!--\s*pin:\s*[a-z][a-z0-9-]*\s*-->", re.IGNORECASE)
 ROSTER_DESC_RE = re.compile(
     r"^\s*[-*+]\s+`([^`]+)`\s*(?:—|–|-|:)\s*(.+?)\s*$"
@@ -155,9 +169,40 @@ TOOLS = [
                 "name": NAME_PROP, "namespace": NS_PROP, "section": SECTION_PROP,
                 "rev": {"type": "string", "description": "Git sha (4-40 hex)."},
                 "outline": {"type": "boolean", "default": False},
+                "links": {"type": "boolean", "default": False,
+                          "description": "Also list the categories it links to and the "
+                                         "ones that link to it. Check before a rename, "
+                                         "split or delete."},
                 "full": {"type": "boolean", "default": False},
             },
             "required": ["name"],
+        },
+        "annotations": READ,
+    },
+    {
+        "name": "memory_get_many",
+        "title": "Read several sections at once",
+        "description": "memory_get for up to 20 targets in one call, for example the hits "
+                       "of one memory_search. Each answer carries its own etag; a target "
+                       "that does not exist reports its error in place. All answers share "
+                       "one budget of 40000 characters; targets over it are listed by name.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array", "minItems": 1, "maxItems": GET_MANY_MAX,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": NAME_PROP, "namespace": NS_PROP, "section": SECTION_PROP,
+                            "outline": {"type": "boolean", "default": False},
+                            "full": {"type": "boolean", "default": False},
+                        },
+                        "required": ["name"],
+                    },
+                },
+            },
+            "required": ["items"],
         },
         "annotations": READ,
     },
@@ -208,7 +253,9 @@ TOOLS = [
                        "new as lines at the end of section. etag is optional: without "
                        "it the server reads the current text and applies the edit to "
                        "that. Cannot add or rename a '## ' heading (use memory_write). "
-                       "Prefer this over memory_write for a change of a few lines.",
+                       "Prefer this over memory_write for a change of a few lines. "
+                       "Several changes to one file: pass edits; they are applied in "
+                       "order as one write, all or nothing.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -223,6 +270,20 @@ TOOLS = [
                         "description": "Replacement text; empty deletes old. For "
                                        "append: the lines to add."},
                 "section": SECTION_PROP,
+                "edits": {
+                    "type": "array", "minItems": 1, "maxItems": EDITS_MAX,
+                    "description": "Instead of old / new: several edits. op and section "
+                                   "default to the top-level values.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "op": {"type": "string", "enum": ["replace", "append"]},
+                            "old": {"type": "string"}, "new": {"type": "string"},
+                            "section": {"type": "string"},
+                        },
+                        "required": ["new"],
+                    },
+                },
                 "etag": {"type": "string",
                          "description": "Optional; without it the server re-reads."},
                 "topic": {"type": "string",
@@ -258,12 +319,18 @@ TOOLS = [
         "name": "memory_history",
         "title": "Revision history",
         "description": "Git revisions of a category or doc, newest first: sha, date, "
-                       "size, commit message.",
+                       "size, commit message. With diff=<sha>: what changed since that "
+                       "revision, as a unified diff.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "name": NAME_PROP, "namespace": NS_PROP,
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 20},
+                "diff": {"type": "string",
+                         "description": "A revision sha: return the diff from it to the last "
+                                        "commit."},
+                "to": {"type": "string",
+                       "description": "With diff: end at this revision instead."},
                 "format": FORMAT_PROP,
             },
             "required": ["name"],
@@ -311,11 +378,31 @@ TOOLS = [
 ]
 TOOLS += [
     {
+        "name": "memory_lint",
+        "title": "Check the store's integrity",
+        "description": "Read-only integrity report: broken [[links]], roster drift, "
+                       "duplicate headings, unbound handoff docs, bad verified dates, "
+                       "categories over the size cap, files a failed commit left out of "
+                       "git. Use it for vault maintenance or after renaming or deleting "
+                       "a category.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "checks": {"type": "array",
+                           "items": {"type": "string", "enum": list(vaultlint.CHECKS)},
+                           "description": "Only these checks; default all."},
+                "prefix": PREFIX_PROP,
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 60},
+            },
+        },
+        "annotations": READ,
+    },
+    {
         "name": "memory_issue_pass",
         "title": "Issue a container pass",
         "description": "Only when YOU have a code-execution container and the user wants "
                        "files moved between it and vault docs. Returns a short-lived "
-                       "bearer the container uses with plain curl, so"
+                       "bearer the container uses with plain curl, so "
                        "file bytes never pass through your context. Docs only, only the "
                        "slugs/globs you name (use the narrowest, e.g. `finflow-source` or "
                        "`finflow-*`; a bare `*` is refused); dies after 5 min idle (each use extends it), 2 h max. "
@@ -402,6 +489,15 @@ class RestError(ToolError):
         self.status = status
         self.detail = detail
         self.body = body
+
+
+class NotFound(ToolError):
+    """No such file. The text suggests close names from the whole namespace, so
+    a caller that may not see all of it (dstokens.py) replaces the text."""
+
+    def __init__(self, name: str, text: str) -> None:
+        super().__init__(text)
+        self.missing_name = name
 
 
 def _detail_of(body: bytes) -> str:
@@ -493,18 +589,27 @@ def unquote_etag(value: str) -> str:
     return (value or "").strip().strip('"')
 
 
+def _note_header(note) -> dict:
+    """The commit caption header; percent-encoded, header values are latin-1."""
+    if not note:
+        return {}
+    return {"x-memory-note": urllib.parse.quote(str(note)[:60], safe=" ")}
+
+
+def _commit_warning(hdrs: dict) -> str:
+    """The route answers 200 even when git failed: the text is stored, its
+    history is not. The model has to hear that, nobody else is listening."""
+    if hdrs.get("x-memory-commit") != "failed":
+        return ""
+    return ("\nWARNING: saved, but the git commit failed: this version is not in the "
+            "history yet. Tell the user (memory_lint check=uncommitted shows it).")
+
+
 class Server:
-    def __init__(self, app, token: str, sections_of, vault: str = "owner",
-                 public_url: str = "", readonly=(), find_section_bounds=None,
-                 fence_mask=None, section_headers=None, grab=None) -> None:
+    def __init__(self, app, token: str, vault: str = "owner", public_url: str = "",
+                 readonly=(), grab=None) -> None:
         self.app = app
         self.token = token
-        self.sections_of = sections_of
-        # The heading helpers live in main.py; they are passed in rather than
-        # reimplemented, so mcpserver.py has exactly one heading parser to agree with.
-        self.find_section_bounds = find_section_bounds
-        self.fence_mask = fence_mask
-        self.section_headers = section_headers
         # Which store this is, said up front: the Claude apps sync connectors
         # per account, and one machine can switch between the owner's account
         # and a relative's, so the same connector name can point at either.
@@ -544,6 +649,17 @@ class Server:
         if status >= 400:
             raise RestError(status, _detail_of(out), out, error_text(status, out))
         return status, hdrs, out
+
+    async def _named(self, args: dict, actor: str, method: str, query: dict = None,
+                     suffix: str = "", body: bytes = b"", extra: dict = None):
+        """rest() on the file the arguments name; a missing file becomes NotFound."""
+        try:
+            return await self.rest(method, self._target(args) + suffix, query, body,
+                                   actor=actor, extra=extra)
+        except RestError as exc:
+            if self._file_missing(exc):
+                raise NotFound(str(args.get("name") or ""), await self._not_found(args, actor))
+            raise
 
     # -- tools -------------------------------------------------------------
 
@@ -618,7 +734,7 @@ class Server:
         section = "<a section of protocol-roster>"
         try:
             _, _, out = await self.rest("GET", "/memory/protocol-roster", actor=actor)
-            names = [n for _i, n in self.section_headers(out.decode("utf-8").splitlines())]
+            names = [n for _i, n in section_headers(out.decode("utf-8").splitlines())]
             picked = None
             for n in names:
                 if "Categories" in n:
@@ -766,24 +882,14 @@ class Server:
             return "skill:" + str(hit["skill"])
         return ""
 
-    def _outline_lines(self, text: str) -> str:
-        if self.section_headers is None:
-            return "\n".join("- " + s["name"] for s in self.sections_of(text))
+    @staticmethod
+    def _outline_lines(text: str) -> str:
         lines = text.splitlines()
-        headers = self.section_headers(lines)
         out = []
-        top_end = headers[0][0] if headers else len(lines)
-        while top_end > 0 and lines[top_end - 1].strip() == "":
-            top_end -= 1
-        if top_end > 0:
-            nbytes = len("\n".join(lines[:top_end]).encode("utf-8"))
-            out.append("- (top) (%d bytes, full=true only)" % nbytes)
-        for pos, (start, name) in enumerate(headers):
-            end = headers[pos + 1][0] if pos + 1 < len(headers) else len(lines)
-            while end > start + 1 and lines[end - 1].strip() == "":
-                end -= 1
+        for start, end, name in section_spans(lines):
             nbytes = len("\n".join(lines[start:end]).encode("utf-8"))
-            out.append("- %s (%d bytes)" % (name, nbytes))
+            out.append("- %s (%d bytes)" % (name, nbytes) if name
+                       else "- (top) (%d bytes, full=true only)" % nbytes)
         return "\n".join(out)
 
     def _search_text(self, hits: list, mode: str, full: bool, limit: int = None) -> str:
@@ -831,15 +937,55 @@ class Server:
             if "score" in hit:
                 head += "  score %s matched %s" % (
                     hit.get("score"), ",".join(str(m) for m in hit.get("matched") or []))
+            if hit.get("verified"):
+                head += "  verified " + str(hit["verified"])
             lines.append(head + "  " + str(hit.get("snippet") or ""))
         if cut_line:
             lines.append(cut_line)
         return _line_cap("\n".join(lines))
 
+    async def _links_text(self, args: dict, actor: str) -> str:
+        if (args.get("namespace") or "memory") != "memory":
+            raise ToolError("links=true works on memory categories only")
+        _, _, out = await self._named(args, actor, "GET", suffix="/links")
+        links = json.loads(out.decode("utf-8"))
+        return "links to: %s\ndocs: %s\nlinked from: %s" % tuple(
+            ", ".join(links[k]) or "-" for k in ("links_to", "docs", "linked_from"))
+
+    async def _similar_text(self, args: dict, section: str, added: str, actor: str) -> str:
+        """Names lines elsewhere that hold most of the words of a line just
+        written, or "". Lines are compared, not sections: a long section shares
+        most words with anything. Advice after a finished write: never fails it."""
+        name = str(args.get("name") or "")
+        if (args.get("namespace") or "memory") != "memory" or name.startswith("protocol"):
+            return ""
+        close = []
+        for line in sorted(added.splitlines(), key=len, reverse=True)[:SIMILAR_MAX_LINES]:
+            words = set(SIMILAR_WORD_RE.findall(line.lower()[:SIMILAR_CHARS]))
+            if len(words) < SIMILAR_MIN_WORDS:
+                break
+            try:
+                _, _, out = await self.rest(
+                    "GET", "/memory/search",
+                    {"q": " ".join(sorted(words)), "mode": "rank", "limit": 6}, actor=actor)
+                hits = json.loads(out.decode("utf-8"))
+            except Exception:
+                return ""
+            for h in hits:
+                other = set(SIMILAR_WORD_RE.findall(str(h.get("snippet") or "").lower()))
+                where = "%s § %s :%s" % (h["category"], h.get("section") or "(top)", h["line"])
+                if (h["category"], h.get("section")) != (name, section) and where not in close \
+                        and len(words & other) >= SIMILAR_SHARE * len(words):
+                    close.append(where)
+        if not close:
+            return ""
+        return ("\nsimilar line exists in: %s. If it is the same fact, keep one copy and "
+                "link to it." % "; ".join(close[:3]))
+
     # -- edit helpers --------------------------------------------------------
 
     def _heading_names(self, text: str) -> list:
-        return [n for _i, n in self.section_headers(text.splitlines())]
+        return [n for _i, n in section_headers(text.splitlines())]
 
     def _check_headings(self, before: str, after: str) -> None:
         if self._heading_names(before) != self._heading_names(after):
@@ -854,16 +1000,8 @@ class Server:
             pos += len(line) + 1
         return pos
 
-    def _section_at_line(self, lines: list, index: int) -> str:
-        name = ""
-        for i, heading in self.section_headers(lines):
-            if i > index:
-                break
-            name = heading
-        return name
-
     def _unknown_section(self, text: str, section: str) -> str:
-        names = [n for _i, n in self.section_headers(text.splitlines())]
+        names = [n for _i, n in section_headers(text.splitlines())]
         return "section '%s' not found; available sections: %s" % (section, ", ".join(names))
 
     def _edit_apply(self, text: str, args: dict, name: str):
@@ -888,7 +1026,7 @@ class Server:
 
             lines = text.splitlines()
             if section:
-                bounds = self.find_section_bounds(lines, section)
+                bounds = find_section_bounds(lines, section)
                 if bounds is None:
                     raise ToolError(self._unknown_section(text, section))
                 start, end = bounds
@@ -922,7 +1060,7 @@ class Server:
                 change_section = section
             else:
                 line_no = text[:area_start + at].count("\n")
-                change_section = self._section_at_line(lines, line_no)
+                change_section = section_at(lines, line_no)
             return new_text, {"section": change_section or "(top)"}
 
         # op == "append"
@@ -932,14 +1070,14 @@ class Server:
         if not isinstance(new, str) or not new.strip():
             raise ToolError("new is required for op=append")
         lines = text.splitlines()
-        bounds = self.find_section_bounds(lines, section)
+        bounds = find_section_bounds(lines, section)
         if bounds is None:
-            names = [n for _i, n in self.section_headers(lines)]
+            names = [n for _i, n in section_headers(lines)]
             raise ToolError(
                 "section '%s' not found; available sections: %s. to add a section "
                 "use memory_write with upsert=true" % (section, ", ".join(names)))
         new_lines = new.splitlines()
-        if self.section_headers(new_lines):
+        if section_headers(new_lines):
             raise ToolError(HEADING_ERROR)
 
         start, end = bounds
@@ -962,6 +1100,45 @@ class Server:
             new_text += "\n"
         self._check_headings(text, new_text)
         return new_text, {"section": section}
+
+    @staticmethod
+    def _edits_arg(args: dict) -> list:
+        """The edits of one memory_edit call: `edits`, or the single edit spelled
+        out in the top-level arguments. A top-level section is the default."""
+        edits = args.get("edits")
+        if edits is None:
+            edits = [args]
+        else:
+            if any(args.get(k) is not None for k in ("old", "new")):
+                raise ToolError("pass either edits or old / new, not both")
+            if not isinstance(edits, list) or not 1 <= len(edits) <= EDITS_MAX \
+                    or not all(isinstance(e, dict) for e in edits):
+                raise ToolError("edits must be a list of 1-%d objects" % EDITS_MAX)
+            edits = [{"op": args.get("op"), "section": args.get("section"), **e} for e in edits]
+        for e in edits:
+            if (e.get("op") or "replace") not in ("replace", "append"):
+                raise ToolError("op must be 'replace' or 'append'")
+        return edits
+
+    def _edits_apply(self, text: str, edits: list, name: str) -> tuple:
+        """(new text, sections changed, message when nothing changed). Each edit
+        sees the result of the one before it; one that fails fails them all."""
+        sections, message = [], "no change"
+        for n, edit in enumerate(edits, 1):
+            try:
+                after, meta = self._edit_apply(text, edit, name)
+            except ToolError as exc:
+                if len(edits) == 1:
+                    raise
+                raise ToolError("edit %d of %d: %s Nothing was written." % (n, len(edits), exc))
+            if after is None:
+                if len(edits) == 1:
+                    message = meta.get("message") or message
+                continue
+            text = after
+            if meta["section"] not in sections:
+                sections.append(meta["section"])
+        return text, sections, message
 
     @staticmethod
     def _edit_result(before: str, after: str, name: str, section: str,
@@ -1030,7 +1207,7 @@ class Server:
                 names.add(str(rec["name"]))
         return names
 
-    async def _grab_call(self, args: dict, actor: str) -> str:
+    async def _tool_grab(self, args: dict, actor: str) -> str:
         if self.grab is None:
             raise ToolError("memory_grab is not enabled on this instance; use memory_search")
         question = " ".join(str(args.get("question") or "").split())
@@ -1084,283 +1261,312 @@ class Server:
                      + self._search_text(newer, "rank", False))
         return _cap_total(_line_cap(text))
 
-    async def call(self, name: str, args: dict, actor: str) -> str:
-        if name == "memory_list":
-            _, hdrs, out = await self.rest("GET", self._base(args), actor=actor)
+    async def _tool_list(self, args: dict, actor: str) -> str:
+        _, hdrs, out = await self.rest("GET", self._base(args), actor=actor)
+        return self._head(hdrs) + out.decode("utf-8")
+
+    async def _tool_index(self, args: dict, actor: str) -> str:
+        base = self._base(args)
+        ns = base[1:]
+        prefix = self._prefix_arg(args)
+        detail = args.get("detail")
+        if detail is None:
+            detail = "sections" if prefix else "summary"
+        if detail not in ("summary", "sections"):
+            raise ToolError("detail must be 'summary' or 'sections'")
+        fmt = self._format_arg(args)
+        _, hdrs, out = await self.rest("GET", base + "/index",
+                                       {"prefix": prefix or None}, actor=actor)
+        if fmt == "json":
             return self._head(hdrs) + out.decode("utf-8")
+        data = json.loads(out.decode("utf-8"))
+        text = await self._index_text(ns, data, detail, prefix, actor)
+        return _cap_total(self._head(hdrs) + _line_cap(text))
 
-        if name == "memory_index":
-            base = self._base(args)
-            ns = base[1:]
-            prefix = self._prefix_arg(args)
-            detail = args.get("detail")
-            if detail is None:
-                detail = "sections" if prefix else "summary"
-            if detail not in ("summary", "sections"):
-                raise ToolError("detail must be 'summary' or 'sections'")
-            fmt = self._format_arg(args)
-            _, hdrs, out = await self.rest("GET", base + "/index",
-                                           {"prefix": prefix or None}, actor=actor)
-            if fmt == "json":
-                return self._head(hdrs) + out.decode("utf-8")
-            data = json.loads(out.decode("utf-8"))
-            text = await self._index_text(ns, data, detail, prefix, actor)
-            return _cap_total(self._head(hdrs) + _line_cap(text))
-
-        if name == "memory_grab":
-            return await self._grab_call(args, actor)
-
-        if name == "memory_search":
-            fmt = self._format_arg(args)
-            prefix = self._prefix_arg(args)
-            query = {"q": args.get("query", ""), "scope": args.get("scope") or "memory",
-                     "mode": args.get("mode") or "rank",
-                     "full": 1 if args.get("full") else 0,
-                     "limit": int(args.get("limit") or 10)}
-            if prefix:
-                query["prefix"] = prefix
+    async def _tool_search(self, args: dict, actor: str) -> str:
+        fmt = self._format_arg(args)
+        prefix = self._prefix_arg(args)
+        query = {"q": args.get("query", ""), "scope": args.get("scope") or "memory",
+                 "mode": args.get("mode") or "rank",
+                 "full": 1 if args.get("full") else 0,
+                 "limit": int(args.get("limit") or 10)}
+        if prefix:
+            query["prefix"] = prefix
+        _, _, out = await self.rest("GET", "/memory/search", query, actor=actor)
+        hits = json.loads(out.decode("utf-8"))
+        fell_back = False
+        if not hits and query["mode"] == "and" and len(query["q"].split()) > 1:
+            query["mode"] = "rank"
+            fell_back = True
             _, _, out = await self.rest("GET", "/memory/search", query, actor=actor)
             hits = json.loads(out.decode("utf-8"))
-            fell_back = False
-            if not hits and query["mode"] == "and" and len(query["q"].split()) > 1:
-                query["mode"] = "rank"
-                fell_back = True
-                _, _, out = await self.rest("GET", "/memory/search", query, actor=actor)
-                hits = json.loads(out.decode("utf-8"))
-            if fmt == "json":
-                return out.decode("utf-8")
-            text = self._search_text(hits, query["mode"], bool(query["full"]), query["limit"])
-            if fell_back and hits:
-                text = "(no line matched every term; ranked OR search instead)\n" + text
-            return text
+        if fmt == "json":
+            return out.decode("utf-8")
+        text = self._search_text(hits, query["mode"], bool(query["full"]), query["limit"])
+        if fell_back and hits:
+            text = "(no line matched every term; ranked OR search instead)\n" + text
+        return text
 
-        if name == "memory_get":
-            path = self._target(args)
-            query = {"section": args.get("section"), "rev": args.get("rev")}
+    async def _tool_get(self, args: dict, actor: str) -> str:
+        query = {"section": args.get("section"), "rev": args.get("rev")}
+        _, hdrs, out = await self._named(args, actor, "GET", query)
+        text = out.decode("utf-8")
+        etag = unquote_etag(hdrs.get("etag", ""))
+        head = "etag: %s" % etag
+        if args.get("rev"):
+            head += "  (revision %s -- read-only; writes need the current etag)" % args["rev"]
+        elif args.get("section") and not args.get("outline"):
+            head += "  (whole-file etag; valid for a write to any section)"
+        if args.get("links"):
+            head += "\n" + await self._links_text(args, actor)
+        if args.get("outline"):
+            return "%s\nsections:\n%s" % (head, self._outline_lines(text))
+        if not args.get("section") and not args.get("full") and len(text) > READ_CAP:
+            return (
+                "%s\nsections:\n%s\n[file is %d bytes: pass section=, or full=true]"
+                % (head, self._outline_lines(text), len(out))
+            )
+        return head + "\n\n" + text
+
+    async def _tool_get_many(self, args: dict, actor: str) -> str:
+        """Several memory_get answers under one size budget. An item that fails
+        reports its error in place; the others are still answered."""
+        items = args.get("items")
+        if not isinstance(items, list) or not 1 <= len(items) <= GET_MANY_MAX:
+            raise ToolError("items must be a list of 1-%d objects with a name" % GET_MANY_MAX)
+        blocks, skipped, used = [], [], 0
+        for item in items:
+            if not isinstance(item, dict):
+                raise ToolError("each item must be an object: {name, section?, namespace?}")
+            want = {k: item.get(k) for k in ("name", "namespace", "section", "outline", "full")}
+            label = "%s:%s" % (want["namespace"] or "memory", want["name"])
+            if want["section"]:
+                label += " § %s" % want["section"]
             try:
-                _, hdrs, out = await self.rest("GET", path, query, actor=actor)
+                text = await self._tool_get(want, actor)
+            except ToolError as exc:
+                text = "ERROR: %s" % exc
+            if blocks and used + len(text) > READ_CAP:
+                skipped.append(label)
+                continue
+            used += len(text)
+            blocks.append("=== %s ===\n%s" % (label, text))
+        if skipped:
+            blocks.append("[over the %d char budget, read these in another call: %s]"
+                          % (READ_CAP, "; ".join(skipped)))
+        return "\n\n".join(blocks)
+
+    async def _tool_write(self, args: dict, actor: str) -> str:
+        content = args.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise ToolError("content is required and must not be empty")
+        etag = unquote_etag(args.get("etag") or "")
+        extra = {"if-match": '"%s"' % etag} if etag else {"if-none-match": "*"}
+        if args.get("section") and not etag:
+            raise ToolError("a section write needs the etag from memory_get")
+        extra.update(_note_header(args.get("note")))
+        query = {"section": args.get("section"),
+                 "mode": "upsert" if args.get("upsert") else "",
+                 "rename_to": args.get("rename_to"),
+                 "topic": args.get("topic")}
+        try:
+            _, hdrs, _ = await self._named(args, actor, "PUT", query,
+                                           body=content.encode("utf-8"), extra=extra)
+        except RestError as exc:
+            if exc.status == 422 and not etag and (args.get("namespace") or "memory") == "memory":
+                raise ToolError(str(exc) + await self._roster_hint(args, actor))
+            raise
+        new = unquote_etag(hdrs.get("etag", ""))
+        msg = "written. new etag: %s" % new
+        if new and new == etag:
+            msg = "no change (content identical). etag: %s" % new
+        msg += _commit_warning(hdrs)
+        if args.get("section") and new != etag:
+            msg += await self._similar_text(args, args.get("rename_to") or args["section"],
+                                            content, actor)
+        return msg
+
+    async def _tool_edit(self, args: dict, actor: str) -> str:
+        ns = args.get("namespace") or "memory"
+        if ns == "skills":
+            raise ToolError("memory_edit cannot write skills; use memory_write")
+        if ns not in ("memory", "docs"):
+            raise ToolError("namespace must be 'memory' or 'docs'")
+        edits = self._edits_arg(args)
+        name = str(args.get("name") or "")
+        given = unquote_etag(args.get("etag") or "")
+        attempts = 1 if given else 3
+        for attempt in range(attempts):
+            _, hdrs, out = await self._named(args, actor, "GET")
+            # LF only, as the write will store it: the offsets in _edit_apply
+            # count one character per line end
+            before = out.decode("utf-8").replace("\r\n", "\n")
+            current = unquote_etag(hdrs.get("etag", ""))
+            after, sections, message = self._edits_apply(before, edits, name)
+            if not sections:
+                return message
+            where = ", ".join(sections)
+            extra = {"if-match": '"%s"' % (given or current),
+                     **_note_header(args.get("note") or "edit § " + where)}
+            try:
+                _, put_hdrs, _ = await self._named(args, actor, "PUT",
+                                                   {"topic": args.get("topic")},
+                                                   body=after.encode("utf-8"), extra=extra)
             except RestError as exc:
-                if self._file_missing(exc):
-                    raise ToolError(await self._not_found(args, actor))
+                if exc.status == 409 and not given:
+                    if attempt < attempts - 1:
+                        continue
+                    raise ToolError("HTTP 409: the file changes too fast (3 attempts); "
+                                    "retry -- someone changed it since the read.")
                 raise
+            new_etag = unquote_etag(put_hdrs.get("etag", ""))
+            return _line_cap(self._edit_result(before, after, name, where, new_etag)) \
+                + _commit_warning(put_hdrs) \
+                + await self._similar_text(args, sections[0], "\n".join(
+                    str(e.get("new") or "") for e in edits), actor)
+        raise ToolError("the file changes too fast; retry")
+
+    async def _tool_delete(self, args: dict, actor: str) -> str:
+        etag = unquote_etag(args.get("etag") or "")
+        if not etag:
+            raise ToolError("etag is required (from memory_get)")
+        extra = {"if-match": '"%s"' % etag, **_note_header(args.get("note"))}
+        _, hdrs, _ = await self._named(args, actor, "DELETE", {"section": args.get("section")},
+                                       extra=extra)
+        new = unquote_etag(hdrs.get("etag", ""))
+        return "deleted." + (" new etag: %s" % new if new else "") + _commit_warning(hdrs)
+
+    async def _tool_history(self, args: dict, actor: str) -> str:
+        fmt = self._format_arg(args)
+        if args.get("diff"):
+            _, _, out = await self._named(args, actor, "GET",
+                                          {"rev": args["diff"], "to": args.get("to")}, "/diff")
             text = out.decode("utf-8")
-            etag = unquote_etag(hdrs.get("etag", ""))
-            head = "etag: %s" % etag
-            if args.get("rev"):
-                head += "  (revision %s -- read-only; writes need the current etag)" % args["rev"]
-            elif args.get("section") and not args.get("outline"):
-                head += "  (whole-file etag; valid for a write to any section)"
-            if args.get("outline"):
-                return "%s\nsections:\n%s" % (head, self._outline_lines(text))
-            if not args.get("section") and not args.get("full") and len(text) > READ_CAP:
-                return (
-                    "%s\nsections:\n%s\n[file is %d bytes: pass section=, or full=true]"
-                    % (head, self._outline_lines(text), len(out))
-                )
-            return head + "\n\n" + text
+            if len(text) > READ_CAP:
+                text = text[:READ_CAP].rstrip() + "\n[cut at %d chars: diff a later revision]" % READ_CAP
+            return text or "no difference"
+        _, _, out = await self._named(args, actor, "GET",
+                                      {"limit": int(args.get("limit") or 20)}, "/history")
+        if fmt == "json":
+            return out.decode("utf-8")
+        revs = json.loads(out.decode("utf-8"))
+        if not revs:
+            return "0 revisions"
+        lines = []
+        for r in revs:
+            b = r.get("bytes")
+            size = "-" if b is None else "%dB" % b
+            lines.append("%s  %s  %s  %s" % (
+                r.get("short") or str(r.get("sha") or "")[:8],
+                r.get("date") or "",
+                size,
+                r.get("message") or "",
+            ))
+        return _line_cap("\n".join(lines))
 
-        if name == "memory_write":
-            path = self._target(args)
-            content = args.get("content")
-            if not isinstance(content, str) or not content.strip():
-                raise ToolError("content is required and must not be empty")
-            etag = unquote_etag(args.get("etag") or "")
-            extra = {"if-match": '"%s"' % etag} if etag else {"if-none-match": "*"}
-            if args.get("section") and not etag:
-                raise ToolError("a section write needs the etag from memory_get")
-            if args.get("note"):
-                extra["x-memory-note"] = urllib.parse.quote(str(args["note"])[:60], safe=" ")
-            query = {"section": args.get("section"),
-                     "mode": "upsert" if args.get("upsert") else "",
-                     "rename_to": args.get("rename_to"),
-                     "topic": args.get("topic")}
-            try:
-                status, hdrs, _ = await self.rest("PUT", path, query,
-                                                  content.encode("utf-8"),
-                                                  actor=actor, extra=extra)
-            except RestError as exc:
-                if self._file_missing(exc) and args.get("section"):
-                    raise ToolError(await self._not_found(args, actor))
-                if exc.status == 422 and not etag and (args.get("namespace") or "memory") == "memory":
-                    raise ToolError(str(exc) + await self._roster_hint(args, actor))
-                raise
-            new = unquote_etag(hdrs.get("etag", ""))
-            msg = "written. new etag: %s" % new
-            if new and new == etag:
-                msg = "no change (content identical). etag: %s" % new
-            return msg
+    async def _tool_pins(self, args: dict, actor: str) -> str:
+        fmt = self._format_arg(args)
+        name_filter = str(args.get("name") or "")
+        kind_filter = args.get("kind")
+        query = str(args.get("query") or "")
+        limit = args.get("limit")
+        limit = 40 if limit is None else int(limit)
+        if limit < 1 or limit > 200:
+            raise ToolError("limit must be 1-200")
+        pin_query = {"prefix": name_filter} if name_filter else None
+        _, _, out = await self.rest("GET", "/memory/pins", pin_query, actor=actor)
+        pins = json.loads(out.decode("utf-8"))
+        filtered = pins     # the route already applied the prefix
+        if kind_filter not in (None, ""):
+            filtered = [p for p in filtered if p.get("kind") == kind_filter]
+        terms = [t.lower() for t in query.split() if t]
+        if terms:
+            filtered = [p for p in filtered
+                        if all(t in str(p.get("text") or "").lower() for t in terms)]
+        if fmt == "json":
+            if name_filter or kind_filter or terms:
+                return json.dumps(filtered[:limit])
+            return out.decode("utf-8")
+        if not name_filter and not kind_filter and not terms:
+            return self._pins_summary(pins)
+        return self._pins_list(filtered, limit)
 
-        if name == "memory_edit":
-            ns = args.get("namespace") or "memory"
-            if ns == "skills":
-                raise ToolError("memory_edit cannot write skills; use memory_write")
-            if ns not in ("memory", "docs"):
-                raise ToolError("namespace must be 'memory' or 'docs'")
-            op = args.get("op") or "replace"
-            if op not in ("replace", "append"):
-                raise ToolError("op must be 'replace' or 'append'")
-            path = self._target(args)
-            given = unquote_etag(args.get("etag") or "")
-            attempts = 1 if given else 3
-            for attempt in range(attempts):
-                try:
-                    _, hdrs, out = await self.rest("GET", path, actor=actor)
-                except RestError as exc:
-                    if self._file_missing(exc):
-                        raise ToolError(await self._not_found(args, actor))
-                    raise
-                before = out.decode("utf-8")
-                current = unquote_etag(hdrs.get("etag", ""))
-                after, meta = self._edit_apply(before, args, str(args.get("name") or ""))
-                if after is None:
-                    if meta.get("message"):
-                        return meta["message"]
-                    return "no change"
-                section = meta.get("section") or "(top)"
-                raw_note = args.get("note")
-                commit_note = str(raw_note)[:60] if raw_note else ("edit § " + section)[:60]
-                extra = {"if-match": '"%s"' % (given or current),
-                         "x-memory-note": urllib.parse.quote(commit_note, safe=" ")}
-                try:
-                    _, put_hdrs, _ = await self.rest("PUT", path, {"topic": args.get("topic")},
-                                                     after.encode("utf-8"),
-                                                     actor=actor, extra=extra)
-                except RestError as exc:
-                    if self._file_missing(exc):
-                        raise ToolError(await self._not_found(args, actor))
-                    if exc.status == 409 and not given:
-                        if attempt < attempts - 1:
-                            continue
-                        raise ToolError("HTTP 409: the file changes too fast (3 attempts); "
-                                        "retry -- someone changed it since the read.")
-                    raise
-                new_etag = unquote_etag(put_hdrs.get("etag", ""))
-                return _line_cap(self._edit_result(
-                    before, after, str(args.get("name") or ""), section, new_etag))
-            raise ToolError("the file changes too fast; retry")
+    async def _tool_recent(self, args: dict, actor: str) -> str:
+        raw_days = args.get("days")
+        days = max(1, min(7 if raw_days is None else int(raw_days), 90))
+        ns = args.get("namespace") or "all"
+        if ns not in ("memory", "docs", "all"):
+            raise ToolError("namespace must be 'memory', 'docs' or 'all'")
+        prefix = self._prefix_arg(args)
+        raw_limit = args.get("limit")
+        limit = max(1, min(50 if raw_limit is None else int(raw_limit), 200))
+        _, _, out = await self.rest(
+            "GET", "/memory/recent",
+            {"days": days, "ns": ns, "prefix": prefix or None, "limit": limit},
+            actor=actor)
+        records = json.loads(out.decode("utf-8"))
+        lines = ["%d changes in the last %d days" % (len(records), days)]
+        for rec in records:
+            target = ("doc:" + str(rec.get("name") or "")) if rec.get("kind") == "doc" \
+                else str(rec.get("name") or "")
+            line = "%s  %s" % (self._fmt_date(rec.get("date") or ""), target)
+            if rec.get("section"):
+                line += " § " + str(rec["section"])
+            line += "  %s  %s  (%s)" % (rec.get("verb") or "", rec.get("note") or "",
+                                        rec.get("actor") or "")
+            lines.append(line)
+        return _line_cap("\n".join(lines))
 
-        if name == "memory_delete":
-            path = self._target(args)
-            etag = unquote_etag(args.get("etag") or "")
-            if not etag:
-                raise ToolError("etag is required (from memory_get)")
-            extra = {"if-match": '"%s"' % etag}
-            if args.get("note"):
-                extra["x-memory-note"] = urllib.parse.quote(str(args["note"])[:60], safe=" ")
-            try:
-                _, hdrs, _ = await self.rest("DELETE", path, {"section": args.get("section")},
-                                             actor=actor, extra=extra)
-            except RestError as exc:
-                if self._file_missing(exc):
-                    raise ToolError(await self._not_found(args, actor))
-                raise
-            new = unquote_etag(hdrs.get("etag", ""))
-            return "deleted." + (" new etag: %s" % new if new else "")
+    async def _tool_issue_pass(self, args: dict, actor: str) -> str:
+        body = json.dumps({"slugs": args.get("slugs"),
+                           "mode": args.get("mode") or "read"}).encode("utf-8")
+        _, _, out = await self.rest("POST", "/auth/passes", body=body, actor=actor,
+                                    extra={"content-type": "application/json"})
+        rec = json.loads(out.decode("utf-8"))
+        return PASS_HOWTO.format(secret=rec["secret"], id=rec["id"],
+                                 slugs=", ".join(rec["slugs"]), mode=rec["mode"],
+                                 base=self.public_url or "https://<this server>")
 
-        if name == "memory_history":
-            fmt = self._format_arg(args)
-            path = self._target(args) + "/history"
-            try:
-                _, _, out = await self.rest("GET", path,
-                                            {"limit": int(args.get("limit") or 20)},
-                                            actor=actor)
-            except RestError as exc:
-                if self._file_missing(exc):
-                    raise ToolError(await self._not_found(args, actor))
-                raise
-            if fmt == "json":
-                return out.decode("utf-8")
-            revs = json.loads(out.decode("utf-8"))
-            if not revs:
-                return "0 revisions"
-            lines = []
-            for r in revs:
-                b = r.get("bytes")
-                size = "-" if b is None else "%dB" % b
-                lines.append("%s  %s  %s  %s" % (
-                    r.get("short") or str(r.get("sha") or "")[:8],
-                    r.get("date") or "",
-                    size,
-                    r.get("message") or "",
-                ))
-            return _line_cap("\n".join(lines))
+    async def _tool_revoke_pass(self, args: dict, actor: str) -> str:
+        pid = str(args.get("id") or "")
+        if pid and not pid.isalnum():
+            raise ToolError("invalid pass id")
+        _, _, out = await self.rest("DELETE", "/auth/passes" + ("/" + pid if pid else ""),
+                                    actor=actor)
+        return "revoked: %d" % json.loads(out.decode("utf-8"))["revoked"]
 
-        if name == "memory_pins":
-            fmt = self._format_arg(args)
-            name_filter = str(args.get("name") or "")
-            kind_filter = args.get("kind")
-            query = str(args.get("query") or "")
-            limit = args.get("limit")
-            limit = 40 if limit is None else int(limit)
-            if limit < 1 or limit > 200:
-                raise ToolError("limit must be 1-200")
-            pin_query = {"prefix": name_filter} if name_filter else None
-            _, _, out = await self.rest("GET", "/memory/pins", pin_query, actor=actor)
-            pins = json.loads(out.decode("utf-8"))
-            filtered = pins
-            if name_filter:
-                filtered = [p for p in filtered
-                            if p.get("category") == name_filter
-                            or str(p.get("category") or "").startswith(name_filter)]
-            if kind_filter not in (None, ""):
-                filtered = [p for p in filtered if p.get("kind") == kind_filter]
-            terms = [t.lower() for t in query.split() if t]
-            if terms:
-                filtered = [p for p in filtered
-                            if all(t in str(p.get("text") or "").lower() for t in terms)]
-            if fmt == "json":
-                if name_filter or kind_filter or terms:
-                    return json.dumps(filtered[:limit])
-                return out.decode("utf-8")
-            if not name_filter and not kind_filter and not terms:
-                return self._pins_summary(pins)
-            return self._pins_list(filtered, limit)
+    async def _tool_lint(self, args: dict, actor: str) -> str:
+        checks = args.get("checks") or []
+        if not isinstance(checks, list):
+            raise ToolError("checks must be a list of check names")
+        limit = max(1, min(int(args.get("limit") or 60), 500))
+        _, hdrs, out = await self.rest(
+            "GET", "/memory/lint",
+            {"prefix": self._prefix_arg(args), "checks": ",".join(str(c) for c in checks)},
+            actor=actor)
+        report = json.loads(out.decode("utf-8"))
+        found = report["findings"]
+        if not found:
+            return self._head(hdrs) + "0 findings"
+        lines = ["%d findings: %s" % (len(found), ", ".join(
+            "%s %d" % kv for kv in report["counts"].items()))]
+        for f in found[:limit]:
+            where = "%s:%s" % (f["namespace"], f["name"])
+            if f["line"]:
+                where += " :%d" % f["line"]
+            lines.append("[%s] %s  %s" % (f["check"], where, f["detail"]))
+        if len(found) > limit:
+            lines.append("[%d more: narrow with checks= or prefix=, or raise limit]"
+                         % (len(found) - limit))
+        return self._head(hdrs) + _line_cap("\n".join(lines))
 
-        if name == "memory_recent":
-            raw_days = args.get("days")
-            days = max(1, min(7 if raw_days is None else int(raw_days), 90))
-            ns = args.get("namespace") or "all"
-            if ns not in ("memory", "docs", "all"):
-                raise ToolError("namespace must be 'memory', 'docs' or 'all'")
-            prefix = self._prefix_arg(args)
-            raw_limit = args.get("limit")
-            limit = max(1, min(50 if raw_limit is None else int(raw_limit), 200))
-            _, _, out = await self.rest(
-                "GET", "/memory/recent",
-                {"days": days, "ns": ns, "prefix": prefix or None, "limit": limit},
-                actor=actor)
-            records = json.loads(out.decode("utf-8"))
-            lines = ["%d changes in the last %d days" % (len(records), days)]
-            for rec in records:
-                target = ("doc:" + str(rec.get("name") or "")) if rec.get("kind") == "doc" \
-                    else str(rec.get("name") or "")
-                line = "%s  %s" % (self._fmt_date(rec.get("date") or ""), target)
-                if rec.get("section"):
-                    line += " § " + str(rec["section"])
-                line += "  %s  %s  (%s)" % (rec.get("verb") or "", rec.get("note") or "",
-                                            rec.get("actor") or "")
-                lines.append(line)
-            return _line_cap("\n".join(lines))
-
-        if name == "memory_issue_pass":
-            body = json.dumps({"slugs": args.get("slugs"),
-                               "mode": args.get("mode") or "read"}).encode("utf-8")
-            _, _, out = await self.rest("POST", "/auth/passes", body=body, actor=actor,
-                                        extra={"content-type": "application/json"})
-            rec = json.loads(out.decode("utf-8"))
-            return PASS_HOWTO.format(secret=rec["secret"], id=rec["id"],
-                                     slugs=", ".join(rec["slugs"]), mode=rec["mode"],
-                                     base=self.public_url or "https://<this server>")
-
-        if name == "memory_revoke_pass":
-            pid = str(args.get("id") or "")
-            if pid and not pid.isalnum():
-                raise ToolError("invalid pass id")
-            _, _, out = await self.rest("DELETE", "/auth/passes" + ("/" + pid if pid else ""),
-                                        actor=actor)
-            return "revoked: %d" % json.loads(out.decode("utf-8"))["revoked"]
-
-        raise ToolError("unknown tool %r" % name)
+    async def call(self, name: str, args: dict, actor: str) -> str:
+        """Run one tool: memory_<x> is the method _tool_<x>."""
+        method = getattr(self, "_tool_" + name.removeprefix("memory_"), None) \
+            if name in TOOL_NAMES or name == GRAB_TOOL["name"] else None
+        if method is None:
+            raise ToolError("unknown tool %r" % name)
+        return await method(args, actor)
 
     # -- JSON-RPC ------------------------------------------------------------
 

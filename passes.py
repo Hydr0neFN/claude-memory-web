@@ -30,12 +30,13 @@ One uvicorn worker per instance is assumed (as for the login throttles); with
 several workers a pass issued by one would be unknown to the others.
 """
 import fnmatch
-import hashlib
 import hmac
 import re
 import secrets
 import threading
 import time
+
+from storeio import hash_secret
 
 PREFIX = "pass_"
 IDLE_SEC = 300
@@ -49,10 +50,6 @@ MODES = ("read", "readwrite")
 
 class PassError(ValueError):
     pass
-
-
-def _hash(secret: str) -> str:
-    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 
 
 class PassStore:
@@ -91,14 +88,14 @@ class PassStore:
             secret = PREFIX + secrets.token_urlsafe(32)
             rec = {"id": secrets.token_hex(4), "slugs": list(slugs), "mode": mode,
                    "issuer": issuer[:40], "created": now, "last_used": now}
-            self._by_hash[_hash(secret)] = rec
+            self._by_hash[hash_secret(secret)] = rec
             return secret, self.public(rec, now)
 
     def verify(self, secret: str):
         """The live record for this secret (its idle window slid forward), else None."""
         if not secret.startswith(PREFIX):
             return None
-        h = _hash(secret)
+        h = hash_secret(secret)
         now = self._clock()
         with self._lock:
             self._prune(now)

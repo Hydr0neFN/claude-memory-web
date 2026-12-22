@@ -143,12 +143,22 @@
     try { return JSON.parse(text).detail || ('HTTP ' + status); } catch (_) { return 'HTTP ' + status; }
   }
 
+  function etagOf(res) { return (res.headers.get('ETag') || '').replace(/"/g, ''); }
+
+  // The server answers 200 even when git failed: the text is on disk, its
+  // history is not. Saying plain "Saved" would hide that.
+  function toastWritten(res, text) {
+    if (res.headers.get('X-Memory-Commit') === 'failed') {
+      toast('Saved, but the git commit failed: this version is not in the history yet', true);
+    } else toast(text);
+  }
+
   function getItem(kind, name, rev) {
     var url = basePath(kind) + encodeURIComponent(name) + (rev ? '?rev=' + encodeURIComponent(rev) : '');
     return api(url).then(function (res) {
       if (!res.ok) return res.text().then(function (t) { throw new Error(detail(t, res.status)); });
       return res.text().then(function (body) {
-        return { body: body, etag: (res.headers.get('ETag') || '').replace(/"/g, '') };
+        return { body: body, etag: etagOf(res) };
       });
     });
   }
@@ -1137,7 +1147,11 @@
       if (state.dirty && !confirm('Discard unsaved changes?')) return;
       dropDraft(kind, cat);
       setDirty(false);
-      location.hash = isNew ? '#/' : '#/' + kind + '/' + encodeURIComponent(cat);
+      var back = isNew ? '#/' : '#/' + kind + '/' + encodeURIComponent(cat);
+      // After the first save of a new entry the hash already is its address,
+      // and setting it again fires no hashchange.
+      if (location.hash === back) route();
+      else location.hash = back;
     };
     setTimeout(function () { ed.focus(); }, 30);
   }
@@ -1284,12 +1298,12 @@
         $('save').disabled = false;
         if (res.status === 409) return res.text().then(function () { showConflict(kind, cat, text); });
         if (!res.ok) return res.text().then(function (t) { toast(detail(t, res.status), true); });
-        state.etag = (res.headers.get('ETag') || '').replace(/"/g, '');
+        state.etag = etagOf(res);
         state.body = text;
         setDirty(false);
         setSaveState(true);
         dropDraft(kind, isNew ? null : cat);
-        toast('Saved');
+        toastWritten(res, 'Saved');
         // Stay in the editor: Ctrl+S mid-edit must not throw away the caret,
         // the scroll position and the pane split. "Close" is how you leave.
         return refreshIndexes().then(function () {
@@ -1339,9 +1353,9 @@
           body: mine
         }).then(function (res) {
           if (!res.ok) return res.text().then(function (t) { toast(detail(t, res.status), true); });
-          state.etag = (res.headers.get('ETag') || '').replace(/"/g, '');
+          state.etag = etagOf(res);
           setDirty(false);
-          toast('Overwritten. Their version is still in git history.');
+          toastWritten(res, 'Overwritten. Their version is still in git history.');
           return refreshIndexes();
         });
       };
@@ -1485,21 +1499,30 @@
         }).join('');
       }
 
-      // scope=all tags every hit with .kind ('memory' or 'doc'); memory hits
-      // key off .category, doc hits off .doc -- grouped and headed separately
-      // so a handoff never looks like it lives in the same list as a fact.
-      var memHits = hits.filter(function (h) { return h.kind !== 'doc'; });
-      var docHits = hits.filter(function (h) { return h.kind === 'doc'; });
-      var catCount = Object.create(null); memHits.forEach(function (h) { catCount[h.category] = 1; });
-      var docCount = Object.create(null); docHits.forEach(function (h) { docCount[h.doc] = 1; });
+      // scope=all tags every hit with .kind, and the name sits under a key of
+      // its own per kind -- grouped and headed separately so a handoff never
+      // looks like it lives in the same list as a fact.
+      var KINDS = [
+        { kind: 'memory', route: 'c', key: 'category', one: 'category', many: 'categories' },
+        { kind: 'doc', route: 'd', key: 'doc', one: 'doc', many: 'docs', head: 'Docs' },
+        { kind: 'skill', route: 's', key: 'skill', one: 'skill file', many: 'skill files', head: 'Skills' }
+      ];
+      var counts = [], groups = '';
+      KINDS.forEach(function (k) {
+        var list = hits.filter(function (h) { return h.kind === k.kind; });
+        if (!list.length) return;
+        var names = Object.create(null);
+        list.forEach(function (h) { names[h[k.key]] = 1; });
+        var n = Object.keys(names).length;
+        counts.push(n + ' ' + (n === 1 ? k.one : k.many));
+        var body = renderGroups(list, k.route, k.key);
+        groups += k.head
+          ? '<h3 class="search-section">' + k.head + '</h3><div class="doc-hits">' + body + '</div>'
+          : body;
+      });
 
       main('<div class="vhead"><h1>' + hits.length + ' hits</h1></div>' +
-        '<p class="vsub">for <code>' + e(q) + '</code> across ' + Object.keys(catCount).length + ' categories' +
-        (docHits.length ? ' and ' + Object.keys(docCount).length + ' docs' : '') + '</p>' +
-        (memHits.length ? renderGroups(memHits, 'c', 'category') : '') +
-        (docHits.length
-          ? '<h3 class="search-section">Docs</h3><div class="doc-hits">' + renderGroups(docHits, 'd', 'doc') + '</div>'
-          : ''));
+        '<p class="vsub">for <code>' + e(q) + '</code> across ' + counts.join(', ') + '</p>' + groups);
     }).catch(function (err) {
       main('<div class="banner bad">' + e(err.message) + '</div>');
     });
@@ -2063,6 +2086,32 @@
     });
   }
 
+  var LINT_ROUTE = { memory: 'c', docs: 'd', skills: 's' };
+
+  // Findings of GET /memory/lint: links, roster and files that no single write
+  // can check. Filled in after the page, which needs no request of its own.
+  function loadLint() {
+    apiJSON('/memory/lint').then(function (r) {
+      var box = $('lint');
+      if (!box) return;   // navigated away meanwhile
+      if (!r.findings.length) { box.innerHTML = '<p class="muted">No findings.</p>'; return; }
+      box.innerHTML = '<p class="vsub">' + Object.keys(r.counts).map(function (k) {
+        return e(k) + ' ' + r.counts[k];
+      }).join(' · ') + '</p><div class="revs">' + r.findings.map(function (f) {
+        var kind = LINT_ROUTE[f.namespace];
+        var where = e(f.name) + (f.line ? ' <span class="muted">line ' + f.line + '</span>' : '');
+        return '<div class="rev">' + (kind
+          ? '<a class="msg" href="#/' + kind + '/' + encodeURIComponent(f.name) +
+            (f.line ? '/l/' + f.line : '') + '">' + where + '</a>'
+          : '<span class="msg">' + where + '</span>') +
+          '<span class="muted">' + e(f.detail) + '</span><span class="when">' + e(f.check) + '</span></div>';
+      }).join('') + '</div>';
+    }).catch(function (err) {
+      var box = $('lint');
+      if (box) box.innerHTML = '<div class="banner bad">' + e(err.message) + '</div>';
+    });
+  }
+
   // The one place that answers "what needs attention": size first, then
   // freshness. #/stale (the old route) lands here too.
   function viewHealth() {
@@ -2137,7 +2186,9 @@
       }).join('') + '</div>');
     }
 
+    html.push('<h2 class="keyh2">Integrity</h2><div id="lint"><p class="muted">Checking…</p></div>');
     main(html.join(''));
+    loadLint();
 
     var seg = $('stale-seg');
     if (seg) seg.addEventListener('click', function (ev) {

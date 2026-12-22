@@ -153,9 +153,9 @@ check('cross-level duplicate: outline id is h-notes-3 (H1 and H5 each took a slo
 check('cross-level duplicate: render() assigns the same id to the H2',
   crossHtml.indexOf('id="h-notes-3"') >= 0, crossHtml);
 
-/* --- scope guard: main.py's sections_of() stays '##'-only --------------- */
-const mainPy = fs.readFileSync(FIX + 'main.py', 'utf8');
-check("main.py SECTION_RE is unchanged ('## ' only, not H3/H4)",
+/* --- scope guard: main.py's section parser stays '##'-only --------------- */
+const mainPy = fs.readFileSync(FIX + 'mdsections.py', 'utf8');
+check("mdsections.py SECTION_RE is unchanged ('## ' only, not H3/H4)",
   /SECTION_RE = re\.compile\(r"\^##\\s\+\(\.\*\?\)\\s\*\$"\)/.test(mainPy), 'SECTION_RE line missing or changed');
 
 /* --- verified badge ----------------------------------------------------- */

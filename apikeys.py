@@ -18,16 +18,15 @@ stored: the secret is 256 bits of `secrets.token_urlsafe`, so a plain hash is
 enough -- there is nothing to brute-force. That is also why scrypt, which
 webauth uses for nothing any more, would be pure cost here.
 """
-import hashlib
 import hmac
 import json
 import os
 import re
 import secrets
-import tempfile
 import threading
-from datetime import datetime, timezone
 from pathlib import Path
+
+from storeio import hash_secret, now_iso, save_json
 
 PREFIX = "mem_"
 # ASCII only, deliberately. Python's \w matches every Unicode word character,
@@ -46,14 +45,6 @@ SCOPES = ("all", "skills-writer")
 def keys_path() -> Path:
     return Path(os.environ.get("MEMORY_KEYS_FILE")
                 or (Path(__file__).resolve().parent / "apikeys.json"))
-
-
-def now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def hash_secret(secret: str) -> str:
-    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 
 
 class KeyStore:
@@ -109,25 +100,7 @@ class KeyStore:
             self._save_locked(data)
 
     def _save_locked(self, data: dict) -> None:
-        # A unique temp name, not a fixed one: two savers sharing a path both
-        # open it O_TRUNC, and the first to finish replaces a file the second
-        # is still writing. mkstemp also creates at 0600, so the hashes are
-        # never briefly world-readable the way a create-then-chmod would leave
-        # them.
-        fd, tmp = tempfile.mkstemp(dir=str(self.path.parent),
-                                   prefix=self.path.name + ".", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-                json.dump(data, fh, indent=2, sort_keys=True)
-                fh.write("\n")
-            os.replace(tmp, str(self.path))
-        except Exception:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-        os.chmod(str(self.path), 0o600)
+        save_json(self.path, data)
         self._raw = None   # force a re-read; the bytes on disk are now ours
 
     # -- use ---------------------------------------------------------------

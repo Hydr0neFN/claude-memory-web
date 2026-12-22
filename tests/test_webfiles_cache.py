@@ -51,7 +51,9 @@ async def get(path, headers=None):
              "headers": [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()]}
 
     async def receive():
-        return {"type": "http.request", "body": b"", "more_body": False}
+        # Nothing more comes from the client. Answering at once, every time,
+        # kept Starlette's wait-for-disconnect loop spinning without a yield.
+        await asyncio.Event().wait()
 
     async def send(msg):
         sent.append(msg)

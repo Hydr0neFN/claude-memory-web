@@ -44,7 +44,15 @@ import passes
 import passkeys
 import replflag
 import searchrank
+import vaultlint
 import webauth
+from mdsections import (
+    SECTION_RE, SKILL_HEADING_RE, SKILL_ID_RE, SKILL_REF_RE,
+    category_refs_of, doc_refs_of, fence_mask, find_section_bounds, is_handoff_doc,
+    section_at, section_body, section_headers, section_spans, sections_of,
+    skill_find_bounds, title_of, verified_of,
+)
+from storeio import atomic_write
 
 # One code directory can serve several instances, each with its own state (see
 # README "Running several instances"). MEMORY_ENV_FILE names that instance's
@@ -58,27 +66,9 @@ DOCS_DIR = DATA_DIR / "docs"
 SKILLS_DIR = DATA_DIR / "skills"
 WEB_DIR = Path(__file__).parent / "web"
 CATEGORY_RE = re.compile(r"^[a-z0-9-]+$")
-# A skill heading is `## msk-<12 hex> <title>`: an immutable id and a title a
-# write may change. Section addressing uses the id (see skill_find_bounds), so
-# renaming a skill never breaks a caller that reads it by id.
-SKILL_ID_RE = re.compile(r"^## (msk-[0-9a-f]{12}) (.*)$")
-SKILL_HEADING_RE = re.compile(r"^## msk-[0-9a-f]{12} \S.{0,79}$")
-SKILL_REF_RE = re.compile(r"^msk-[0-9a-f]{12}$")
 SKILL_META_RE = re.compile(r"<!--\s*skill:\s*(.*?)\s*-->")
 SKILL_STATUSES = ("probation", "active", "dormant")
 REV_RE = re.compile(r"^[0-9a-f]{4,40}$")
-SECTION_RE = re.compile(r"^##\s+(.*?)\s*$")
-TITLE_RE = re.compile(r"^#(?!#)\s+(.*?)\s*$")
-VERIFIED_RE = re.compile(r"<!--\s*verified:\s*(\d{4}-\d{2}-\d{2}|never)\s*-->")
-DOC_REF_RE = re.compile(r"\[\[doc:([a-z][a-z0-9-]*)\]\]")
-# Deliberately the same shape as the UI's [[category]] rule in md.js: on
-# "[[doc:slug]]" the capture group ([a-z][a-z0-9-]*) reads "doc" and then
-# stops at ':', which isn't in the class, so the immediately-following "]]"
-# check fails and DOC_REF_RE (checked separately, see doc_refs_of) owns that
-# syntax instead. No fence-awareness here, matching doc_refs_of's existing
-# behaviour -- both are additive index metadata, not a place where a stray
-# "[[name]]" inside a code example has ever mattered enough to fix.
-CATEGORY_REF_RE = re.compile(r"\[\[([a-z][a-z0-9-]*)\]\]")
 ACTOR_RE = re.compile(r"^[\w./ -]{1,40}$")
 NOTE_CTRL_RE = re.compile(r"[\x00-\x1f]")
 PIN_MARKER_RE = re.compile(r"<!--\s*pin:\s*([a-z][a-z0-9-]*)\s*-->", re.IGNORECASE)
@@ -232,6 +222,8 @@ def key_scope_allows(scope: str, method: str, path: str) -> bool:
     if scope == "all":
         return True
     if scope == "skills-writer":
+        if path == "/memory/lint":
+            return False   # it names docs, which this scope may not read
         if method == "GET" and (path == "/memory" or path.startswith("/memory/")):
             return True
         if method in ("GET", "PUT") and (path == "/skills" or path.startswith("/skills/")):
@@ -323,6 +315,9 @@ def check_write_auth(request: Request) -> None:
 # does not opt in here -- /memory/*, /auth/*, /mcp, DELETE /docs -- answers a
 # pass with 401 exactly as it would an unknown token.
 PASS_MAX_BODY = 8 * 1024 * 1024
+# Bodies of the login and OAuth endpoints, which answer callers with no
+# credential: a few short fields. Uncapped, one request could buffer the Pi out of memory.
+ANON_MAX_BODY = 64 * 1024
 
 
 def check_doc_auth(request: Request, slug: str = "", write: bool = False):
@@ -370,7 +365,7 @@ async def read_capped_body(request: Request, cap: int) -> bytes:
 # would create data/search.md, but GET /memory/search would forever hit the
 # search endpoint instead of the file. Reject the collision at write time
 # rather than let it happen silently.
-RESERVED_CATEGORIES = {"index", "search", "pins", "recent"}
+RESERVED_CATEGORIES = {"index", "search", "pins", "recent", "lint"}
 RESERVED_DOCS = {"index"}
 RESERVED_SKILLS = {"index", "backlinks"}
 
@@ -390,19 +385,23 @@ def refuse_readonly(category: str) -> None:
         raise HTTPException(status_code=403, detail="read-only: managed by the vault owner")
 
 
-def validate_category(category: str) -> Path:
-    if not CATEGORY_RE.fullmatch(category):
-        raise HTTPException(status_code=400, detail="invalid category name")
-    if category in RESERVED_CATEGORIES:
+def _entry_path(base: Path, name: str, reserved: set, url: str, noun: str) -> Path:
+    if not CATEGORY_RE.fullmatch(name):
+        raise HTTPException(status_code=400, detail="invalid %s" % noun)
+    if name in reserved:
         raise HTTPException(
             status_code=400,
             detail=(
-                "'%s' is a reserved name -- it collides with GET /memory/%s "
-                "and would be unreadable after creation; choose a different "
-                "category name" % (category, category)
+                "'%s' is a reserved name -- it collides with GET %s/%s "
+                "and would be unreadable after creation; choose a different %s"
+                % (name, url, name, noun)
             ),
         )
-    return DATA_DIR / f"{category}.md"
+    return base / f"{name}.md"
+
+
+def validate_category(category: str) -> Path:
+    return _entry_path(DATA_DIR, category, RESERVED_CATEGORIES, "/memory", "category name")
 
 
 # The roster is the map from topic to category. Without it a session cannot
@@ -426,9 +425,13 @@ ROSTER_CATEGORY = "protocol-roster"
 TEST_FIXTURE_RE = re.compile(r"^(?:zz|webui)-|-scratch$")
 
 
+def roster_exempt(category: str) -> bool:
+    return category.startswith("protocol") or bool(TEST_FIXTURE_RE.search(category))
+
+
 def require_rostered(category: str) -> None:
     """Refuse to create a category that the roster does not list."""
-    if category.startswith("protocol") or TEST_FIXTURE_RE.search(category):
+    if roster_exempt(category):
         return
     roster = DATA_DIR / f"{ROSTER_CATEGORY}.md"
     try:
@@ -463,33 +466,11 @@ def require_rostered(category: str) -> None:
 
 
 def validate_doc(slug: str) -> Path:
-    if not CATEGORY_RE.fullmatch(slug):
-        raise HTTPException(status_code=400, detail="invalid doc slug")
-    if slug in RESERVED_DOCS:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "'%s' is a reserved name -- it collides with GET /docs/%s "
-                "and would be unreadable after creation; choose a different "
-                "doc slug" % (slug, slug)
-            ),
-        )
-    return DOCS_DIR / f"{slug}.md"
+    return _entry_path(DOCS_DIR, slug, RESERVED_DOCS, "/docs", "doc slug")
 
 
 def validate_skill(domain: str) -> Path:
-    if not CATEGORY_RE.fullmatch(domain):
-        raise HTTPException(status_code=400, detail="invalid skill domain")
-    if domain in RESERVED_SKILLS:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "'%s' is a reserved name -- it collides with GET /skills/%s "
-                "and would be unreadable after creation; choose a different "
-                "skill domain" % (domain, domain)
-            ),
-        )
-    return SKILLS_DIR / f"{domain}.md"
+    return _entry_path(SKILLS_DIR, domain, RESERVED_SKILLS, "/skills", "skill domain")
 
 
 # --------------------------------------------------------------------------
@@ -505,18 +486,24 @@ def blob_sha(data: bytes) -> str:
     return h.hexdigest()
 
 
-def etag_for(path: Path) -> str:
-    return '"%s"' % blob_sha(path.read_bytes())
+def quoted_etag(data: bytes) -> str:
+    return '"%s"' % blob_sha(data)
 
 
 def parse_if_match(raw: str) -> set:
-    """Split an If-Match header into the set of bare (unquoted) etag values."""
+    """Split an If-Match header into the set of bare (unquoted) etag values.
+    The bare wildcard `*` is kept only when it is the whole header (RFC 9110):
+    a quoted "*" is an ordinary etag that matches nothing, so a client that
+    quotes whatever it was given cannot force a write by accident."""
+    if raw.strip() == "*":
+        return {"*"}
     out = set()
     for part in raw.split(","):
         part = part.strip()
         if part.startswith("W/"):
             part = part[2:].strip()
         out.add(part.strip('"'))
+    out.discard("*")
     return out
 
 
@@ -575,9 +562,8 @@ def require_precondition(path: Path, request: Request) -> None:
                 detail="If-Match required; GET the category first to obtain its ETag",
                 headers={"ETag": '"%s"' % current},
             )
-        if "*" in parse_if_match(if_match):
-            return
-        if current not in parse_if_match(if_match):
+        accepted = parse_if_match(if_match)
+        if "*" not in accepted and current not in accepted:
             raise HTTPException(
                 status_code=409,
                 detail="etag mismatch; category changed since you read it",
@@ -719,160 +705,117 @@ def commit_subject(verb: str, target: str, request: Request) -> str:
 
 
 # --------------------------------------------------------------------------
-# markdown helpers
+# store primitives -- /memory, /docs and /skills differ in validation and
+# wording only; reading, writing and deleting a file is the same everywhere.
 # --------------------------------------------------------------------------
 
 
-FENCE_RE = re.compile(r"^\s*```")
-
-
-def fence_mask(lines: list) -> list:
-    """bool per line: True if that line is inside, or is itself a delimiter
-    of, a fenced ``` code block. Every section scanner below is built on
-    this, so a '## ' inside a fenced example is never mistaken for a real
-    heading -- one shared helper rather than four separate scanners."""
-    mask = [False] * len(lines)
-    open_ = False
-    for i, line in enumerate(lines):
-        if FENCE_RE.match(line):
-            mask[i] = True
-            open_ = not open_
-        else:
-            mask[i] = open_
-    return mask
-
-
-def section_headers(lines: list) -> list:
-    """[(index, name)] for every real '## ' heading, in document order,
-    skipping anything inside a fenced code block. Duplicate names: whichever
-    appears first wins in every lookup below, since callers scan this list
-    in order and stop at the first match."""
-    mask = fence_mask(lines)
-    out = []
-    for i, line in enumerate(lines):
-        if mask[i]:
+def read_tree(base: Path, prefix: str = ""):
+    """(path, bytes, mtime) of every *.md file whose name starts with prefix,
+    in name order. Reads run beside writes, so a file deleted between the
+    listing and the read is skipped, not a 500."""
+    for path in sorted(base.glob("*.md")):
+        if not path.stem.startswith(prefix):
             continue
-        m = SECTION_RE.match(line)
-        if m:
-            out.append((i, m.group(1)))
-    return out
-
-
-def sections_of(text: str) -> list:
-    """Return [{name, verified}] for every '## ' header in the document."""
-    lines = text.splitlines()
-    out = []
-    for i, name in section_headers(lines):
-        verified = None
-        for nxt in lines[i + 1 : i + 3]:
-            v = VERIFIED_RE.search(nxt)
-            if v:
-                verified = v.group(1)
-                break
-        out.append({"name": name, "verified": verified})
-    return out
-
-
-def section_at(lines: list, idx: int) -> str:
-    """Name of the nearest real '## ' header at or above line idx."""
-    name = ""
-    for i, hname in section_headers(lines):
-        if i > idx:
-            break
-        name = hname
-    return name
-
-
-def doc_refs_of(text: str) -> list:
-    """[[doc:<slug>]] references in a category body, deduplicated, in
-    first-appearance order."""
-    out = []
-    seen = set()
-    for m in DOC_REF_RE.finditer(text):
-        slug = m.group(1)
-        if slug not in seen:
-            seen.add(slug)
-            out.append(slug)
-    return out
-
-
-def category_refs_of(text: str, self_name: str) -> list:
-    """[[category-name]] references in a category body, deduplicated, in
-    first-appearance order, excluding a reference to self_name -- a category
-    that mentions its own name in its own body doesn't 'reference' itself in
-    the sense the UI's backlink view cares about."""
-    out = []
-    seen = set()
-    for m in CATEGORY_REF_RE.finditer(text):
-        name = m.group(1)
-        if name == self_name or name in seen:
+        try:
+            with path.open("rb") as fh:
+                raw = fh.read()
+                mtime = os.fstat(fh.fileno()).st_mtime
+        except FileNotFoundError:
             continue
-        seen.add(name)
-        out.append(name)
+        yield path, raw, mtime
+
+
+def index_entries(base: Path, key: str, prefix: str, describe) -> list:
+    """One record per file; describe(name, text) adds the namespace's own keys.
+    The etag is the blob sha of the disk bytes, as in GET and the write guard."""
+    out = []
+    for path, raw, mtime in read_tree(base, prefix):
+        stamp = datetime.fromtimestamp(mtime, timezone.utc).isoformat()
+        out.append({
+            key: path.stem,
+            "bytes": len(raw),
+            "mtime": stamp.replace("+00:00", "Z"),
+            "etag": blob_sha(raw),
+            **describe(path.stem, raw.decode("utf-8")),
+        })
     return out
 
 
-def section_bounds_at_index(lines: list, idx: int):
-    """(start, end) of the real section containing line idx, fence-aware.
-    end is trimmed back past any trailing blank lines before the next
-    heading (or EOF), so that blank separator belongs to neither section and
-    a GET/PUT/DELETE round-trip never touches it. Falls back to (0, ...) if
-    idx is above any heading (preamble)."""
-    headers = section_headers(lines)
-    start = 0
-    end = len(lines)
-    for i, _name in headers:
-        if i <= idx:
-            start = i
-        else:
-            end = i
-            break
-    trimmed_end = end
-    while trimmed_end > start + 1 and lines[trimmed_end - 1].strip() == "":
-        trimmed_end -= 1
-    return start, trimmed_end
+def read_entry(path: Path, rel: str, rev: str, section: str, section_reply):
+    """GET of one file, at a revision or as it is now, whole or one section.
+
+    The ETag hashes the bytes ON DISK, not the decoded text. read_text()
+    translates newlines, so a file stored with CRLF would hash differently
+    from what require_precondition() sees, and every write would 409 forever
+    with no concurrent writer (found 2026-08-28 on infra-rpi4-ops). This also
+    keeps the documented invariant that the ETag IS the git blob id."""
+    if rev:
+        if not REV_RE.fullmatch(rev):
+            raise HTTPException(status_code=400, detail="invalid rev")
+        show = git("show", "%s:%s" % (rev, rel), check=False)
+        if show.returncode != 0:
+            raise HTTPException(status_code=404, detail="rev or path not found")
+        body = show.stdout
+        headers = {"ETag": quoted_etag(body.encode("utf-8")), "X-Memory-Rev": rev}
+    else:
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="not found")
+        body = raw.decode("utf-8")
+        headers = {"ETag": quoted_etag(raw)}
+    if section:
+        return section_reply(body, section, headers)
+    return PlainTextResponse(body, headers=headers)
 
 
-def section_body(lines: list, idx: int) -> str:
-    """Full text of the '## ' section containing line idx (see
-    section_bounds_at_index for exactly what "full text" excludes)."""
-    start, end = section_bounds_at_index(lines, idx)
-    return "\n".join(lines[start:end])
+def write_file(path: Path, data: bytes) -> None:
+    """Atomic, so a concurrent read never sees half a file. The temp file goes
+    into .git: same filesystem, and `git add -A` can never commit a leftover."""
+    git_dir = DATA_DIR / ".git"
+    try:
+        mode = path.stat().st_mode & 0o777
+    except FileNotFoundError:
+        mode = 0o644
+    atomic_write(path, data, mode, git_dir if git_dir.is_dir() else None)
 
 
-def section_spans(lines: list) -> list:
-    """[(start, end, name)] for every real '## ' section, bounds identical
-    to section_bounds_at_index. Non-blank preamble above the first heading
-    becomes its own span with name "", so text there is still searchable."""
-    headers = section_headers(lines)
-    raw = []
-    first = headers[0][0] if headers else len(lines)
-    if any(line.strip() for line in lines[:first]):
-        raw.append((0, first, ""))
-    for pos, (i, name) in enumerate(headers):
-        raw.append((i, headers[pos + 1][0] if pos + 1 < len(headers) else len(lines), name))
-    spans = []
-    for start, end, name in raw:
-        while end > start + 1 and lines[end - 1].strip() == "":
-            end -= 1
-        spans.append((start, end, name))
-    return spans
+def write_entry(request: Request, path: Path, data: bytes, target: str,
+                verb: str = "", link=None) -> PlainTextResponse:
+    """Write, commit, answer. Call it inside locked_write, after
+    require_precondition. The ETag is of what we WROTE, never of what arrived:
+    hashing the raw body hands the caller an etag the next write refuses.
+    link: a second (path, text) that belongs to the same commit."""
+    verb = verb or ("PUT" if path.exists() else "CREATE")
+    write_file(path, data)
+    if link:
+        write_file(link[0], link[1].encode("utf-8"))
+    committed = git_commit(commit_subject(verb, target, request))
+    return PlainTextResponse("OK", headers=commit_headers({"ETag": quoted_etag(data)}, committed))
 
 
-def find_section_bounds(lines: list, name: str):
-    """(start, end) bounds of the named '## ' section -- same trailing-blank
-    trimming as section_bounds_at_index, so GET/PUT/DELETE on a name all
-    agree on where the section actually ends. None if absent."""
-    headers = section_headers(lines)
-    for pos, (i, hname) in enumerate(headers):
-        if hname != name:
-            continue
-        end = headers[pos + 1][0] if pos + 1 < len(headers) else len(lines)
-        trimmed_end = end
-        while trimmed_end > i + 1 and lines[trimmed_end - 1].strip() == "":
-            trimmed_end -= 1
-        return i, trimmed_end
-    return None
+async def delete_entry(request: Request, path: Path, target: str, section: str,
+                       cut_section, empty_detail: str) -> PlainTextResponse:
+    """DELETE of a whole file, or of one section through cut_section."""
+    def write():
+        if not path.exists():
+            raise HTTPException(status_code=404, detail="not found")
+        require_precondition(path, request)
+        if section:
+            new_text = cut_section(path, section, empty_detail)
+            return write_entry(request, path, new_text.encode("utf-8"),
+                               "%s#%s" % (target, section), "DELETE")
+        path.unlink()
+        committed = git_commit(commit_subject("DELETE", target, request))
+        return PlainTextResponse("OK", headers=commit_headers({}, committed))
+
+    return await locked_write(write)
+
+
+# --------------------------------------------------------------------------
+# markdown helpers
+# --------------------------------------------------------------------------
 
 
 def section_not_found(text: str, name: str) -> HTTPException:
@@ -890,17 +833,18 @@ def section_header_value(name: str) -> str:
     return urllib.parse.quote(name, safe="")
 
 
+def text_reply(lines: list, start: int, end: int, name: str, headers: dict) -> PlainTextResponse:
+    """lines[start:end] under the whole-file ETag passed in via headers."""
+    return PlainTextResponse("\n".join(lines[start:end]),
+                             headers={**headers, "X-Memory-Section": section_header_value(name)})
+
+
 def section_response(body: str, name: str, headers: dict) -> PlainTextResponse:
-    """The named '## ' section's exact text (see find_section_bounds for
-    what's included), under the whole-file ETag passed in via headers."""
     lines = body.splitlines()
     bounds = find_section_bounds(lines, name)
     if bounds is None:
         raise section_not_found(body, name)
-    start, end = bounds
-    out_headers = dict(headers)
-    out_headers["X-Memory-Section"] = section_header_value(name)
-    return PlainTextResponse("\n".join(lines[start:end]), headers=out_headers)
+    return text_reply(lines, *bounds, name, headers)
 
 
 def section_put_text(path, name: str, raw_body: bytes, mode: str, rename_to: str,
@@ -945,6 +889,12 @@ def section_put_text(path, name: str, raw_body: bytes, mode: str, rename_to: str
 
     text = path.read_text(encoding="utf-8")
     lines = text.splitlines()
+    if heading_name != name and find_section_bounds(lines, heading_name) is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="cannot rename '%s': a section '%s' already exists, and only the "
+                   "first of two equal headings can be read" % (name, heading_name),
+        )
     bounds = find_section_bounds(lines, name)
     if bounds is None:
         if mode != "upsert":
@@ -960,38 +910,29 @@ def section_put_text(path, name: str, raw_body: bytes, mode: str, rename_to: str
     return new_text, heading_name
 
 
+def without_span(lines: list, start: int, end: int, empty_detail: str) -> str:
+    """The file text without lines[start:end]. Refuses to leave a 0-byte husk
+    behind: it would still show up in every listing.
+
+    The blank line after the removed section stays at the head of the tail and
+    the one before it at the end of the head; keeping both would add one blank
+    line per deletion and show up as noise in every later diff."""
+    head, tail = lines[:start], lines[end:]
+    if head and tail and head[-1] == "" and tail[0] == "":
+        tail = tail[1:]
+    new_text = "\n".join(head + tail)
+    if not new_text.strip():
+        raise HTTPException(status_code=400, detail=empty_detail)
+    return new_text if new_text.endswith("\n") else new_text + "\n"
+
+
 def section_delete_text(path, name: str, empty_detail: str) -> str:
-    """New whole-file text after removing a '## ' section. Refuses to leave a
-    0-byte husk behind; see section_put_text for why this is shared."""
     text = path.read_text(encoding="utf-8")
     lines = text.splitlines()
     bounds = find_section_bounds(lines, name)
     if bounds is None:
         raise section_not_found(text, name)
-    start, end = bounds
-    head, tail = lines[:start], lines[end:]
-    # find_section_bounds trims the blank line that separated this section
-    # from the next heading OUT of the section, so it stays at the head of
-    # `tail` -- while the blank that separated the PREVIOUS section from this
-    # one is still at the end of `head`. Joining them leaves two blank lines
-    # where there was one. Harmless to a renderer, but it is byte drift: it
-    # accumulates one blank per deletion and shows up as noise in every
-    # subsequent diff of the file.
-    if head and tail and head[-1] == "" and tail[0] == "":
-        tail = tail[1:]
-    new_text = "\n".join(head + tail)
-    if new_text.strip():
-        if not new_text.endswith("\n"):
-            new_text += "\n"
-    elif new_text:
-        # nothing but whitespace would remain -- normalise to truly empty so
-        # the check below is unambiguous either way.
-        new_text = ""
-    if not new_text.strip():
-        # Deleting this section would leave a husk that still shows up in the
-        # listings. Refuse instead of silently emptying the file.
-        raise HTTPException(status_code=400, detail=empty_detail)
-    return new_text
+    return without_span(lines, *bounds, empty_detail)
 
 
 def validate_skill_headings(data: bytes) -> None:
@@ -1020,37 +961,20 @@ def validate_skill_headings(data: bytes) -> None:
         seen[sid] = i + 1
 
 
-def skill_find_bounds(lines: list, ref: str):
-    """(start, end, name) of the skill section whose heading STARTS with the
-    id `ref`, or None. Same trailing-blank trimming as find_section_bounds, so
-    GET/PUT/DELETE agree on where the section ends. The title may change
-    without breaking a write addressed by id."""
-    headers = section_headers(lines)
-    for pos, (i, hname) in enumerate(headers):
-        if not hname.startswith(ref):
-            continue
-        end = headers[pos + 1][0] if pos + 1 < len(headers) else len(lines)
-        trimmed_end = end
-        while trimmed_end > i + 1 and lines[trimmed_end - 1].strip() == "":
-            trimmed_end -= 1
-        return i, trimmed_end, hname
-    return None
+def skill_not_found(lines: list, ref: str) -> HTTPException:
+    return HTTPException(
+        status_code=404,
+        detail="skill section '%s' not found; available sections: %s"
+               % (ref, ", ".join(n for _i, n in section_headers(lines))),
+    )
 
 
 def skill_section_response(body: str, ref: str, headers: dict) -> PlainTextResponse:
     lines = body.splitlines()
     bounds = skill_find_bounds(lines, ref)
     if bounds is None:
-        available = [n for _i, n in section_headers(lines)]
-        raise HTTPException(
-            status_code=404,
-            detail="skill section '%s' not found; available sections: %s"
-                   % (ref, ", ".join(available)),
-        )
-    start, end, name = bounds
-    out_headers = dict(headers)
-    out_headers["X-Memory-Section"] = section_header_value(name)
-    return PlainTextResponse("\n".join(lines[start:end]), headers=out_headers)
+        raise skill_not_found(lines, ref)
+    return text_reply(lines, *bounds, headers)
 
 
 def skill_section_put_text(path, ref: str, raw_body: bytes):
@@ -1111,29 +1035,12 @@ def skill_section_put_text(path, ref: str, raw_body: bytes):
 
 
 def skill_section_delete_text(path, ref: str, empty_detail: str) -> str:
-    text = path.read_text(encoding="utf-8")
-    lines = text.splitlines()
+    lines = path.read_text(encoding="utf-8").splitlines()
     bounds = skill_find_bounds(lines, ref)
     if bounds is None:
-        available = [n for _i, n in section_headers(lines)]
-        raise HTTPException(
-            status_code=404,
-            detail="skill section '%s' not found; available sections: %s"
-                   % (ref, ", ".join(available)),
-        )
+        raise skill_not_found(lines, ref)
     start, end, _name = bounds
-    head, tail = lines[:start], lines[end:]
-    if head and tail and head[-1] == "" and tail[0] == "":
-        tail = tail[1:]
-    new_text = "\n".join(head + tail)
-    if new_text.strip():
-        if not new_text.endswith("\n"):
-            new_text += "\n"
-    elif new_text:
-        new_text = ""
-    if not new_text.strip():
-        raise HTTPException(status_code=400, detail=empty_detail)
-    return new_text
+    return without_span(lines, start, end, empty_detail)
 
 
 def skill_meta_of(lines: list, start: int, end: int) -> dict:
@@ -1227,6 +1134,14 @@ _pins_lock = threading.Lock()
 _STAT_SETTLE_NS = 20_000_000  # 20 ms: don't cache a signature from the current fs tick
 
 
+def settled_signature(st, now_ns: int):
+    """(mtime, ctime, size) of a file, or None while it is too fresh to trust:
+    a second write in the same filesystem tick would leave it unchanged."""
+    if now_ns - st.st_mtime_ns < _STAT_SETTLE_NS:
+        return None
+    return st.st_mtime_ns, st.st_ctime_ns, st.st_size
+
+
 def _file_pins(path: Path) -> list:
     text = path.read_text(encoding="utf-8")
     lines = text.splitlines()
@@ -1279,18 +1194,14 @@ def scan_pins(prefix: str = "") -> list:
             name = path.name
             stem = path.stem
             present.add(name)
-            if prefix and not (stem == prefix or stem.startswith(prefix)):
+            if not stem.startswith(prefix):
                 continue
             try:
                 st = path.stat()
             except FileNotFoundError:
                 present.discard(name)
                 continue
-            sig = (
-                (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
-                if now_ns - st.st_mtime_ns >= _STAT_SETTLE_NS
-                else None
-            )
+            sig = settled_signature(st, now_ns)
             cached = _pins_files.get(name)
             if sig is None or cached is None or cached[0] != sig:
                 try:
@@ -1356,7 +1267,7 @@ async def login(request: Request):
         raise HTTPException(status_code=429, detail="too many attempts; wait a few minutes")
 
     try:
-        supplied = str((await request.json()).get("token") or "")
+        supplied = str(json.loads(await read_capped_body(request, ANON_MAX_BODY)).get("token") or "")
     except Exception:
         supplied = ""
 
@@ -2088,7 +1999,7 @@ def recent(request: Request, days: int = 7, ns: str = "all", prefix: str = "",
         if ns == "docs" and kind != "doc":
             continue
         name = Path(path).stem
-        if prefix and not (name == prefix or name.startswith(prefix)):
+        if not name.startswith(prefix):
             continue
         verb, section, actor_name, note_text = parse_subject(commit["subject"])
         out.append({
@@ -2104,28 +2015,46 @@ def recent(request: Request, days: int = 7, ns: str = "all", prefix: str = "",
 def index(request: Request, prefix: str = ""):
     """Cheap map of the whole store: sizes, mtimes, and '##' section names."""
     check_auth(request)
-    out = []
-    paths = sorted(DATA_DIR.glob("*.md"))
-    if prefix:
-        paths = [p for p in paths if p.stem == prefix or p.stem.startswith(prefix)]
-    for path in paths:
-        raw = path.read_bytes()   # blob sha of disk bytes, same as GET and the write guard
-        text = raw.decode("utf-8")
-        stat = path.stat()
-        out.append(
-            {
-                "category": path.stem,
-                "bytes": stat.st_size,
-                "mtime": datetime.fromtimestamp(stat.st_mtime, timezone.utc)
-                .isoformat()
-                .replace("+00:00", "Z"),
-                "etag": blob_sha(raw),
-                "sections": sections_of(text),
-                "docs": doc_refs_of(text),
-                "refs": category_refs_of(text, path.stem),
-            }
+    return JSONResponse(index_entries(DATA_DIR, "category", prefix, lambda name, text: {
+        "sections": sections_of(text),
+        "docs": doc_refs_of(text),
+        "refs": category_refs_of(text, name),
+    }))
+
+
+def git_dirty() -> list:
+    """Paths that differ from HEAD: what a failed commit left behind."""
+    status = git("--no-optional-locks", "status", "--porcelain", "-z", "--no-renames",
+                 check=False)
+    return [entry[3:] for entry in status.stdout.split("\0") if entry[3:]]
+
+
+@app.get("/memory/lint")
+async def lint(request: Request, prefix: str = "", checks: str = ""):
+    """Integrity findings over all three namespaces (see vaultlint.py), read
+    from disk on every call. checks: comma-separated names, default all."""
+    check_auth(request)
+    wanted = {c.strip() for c in checks.split(",") if c.strip()}
+    unknown = wanted - set(vaultlint.CHECKS)
+    if unknown:
+        raise HTTPException(
+            status_code=400,
+            detail="unknown check %s; one of: %s"
+                   % (", ".join(sorted(unknown)), ", ".join(vaultlint.CHECKS)),
         )
-    return JSONResponse(out)
+
+    def collect(dirty):
+        memory, docs, skills = (
+            {path.stem: raw.decode("utf-8", "replace") for path, raw, _mtime in read_tree(base)}
+            for base in (DATA_DIR, DOCS_DIR, SKILLS_DIR)
+        )
+        return vaultlint.run(memory, docs, skills, roster_exempt, dirty)
+
+    # Under the write lock: a file between its rename and its commit is a
+    # write in progress, not a failed one.
+    dirty = await locked_write(git_dirty)
+    findings = await run_in_threadpool(collect, dirty)
+    return JSONResponse(vaultlint.report(findings, wanted, prefix))
 
 
 _rank_files = {}       # (kind, name) -> ((mtime_ns, ctime_ns, size) | None, [searchrank.Unit])
@@ -2134,6 +2063,10 @@ _rank_cache = {}        # scope -> searchrank.Index
 _rank_lock = threading.Lock()   # sync routes run in a threadpool; build once, not per request
 _RANK_KINDS = {"memory": ("memory",), "docs": ("doc",), "skills": ("skill",),
                "all": ("memory", "doc", "skill")}
+
+
+# Which key of a search hit carries the name.
+_HIT_KEY = {"memory": "category", "doc": "doc", "skill": "skill"}
 
 
 def _rank_dir(kind: str) -> Path:
@@ -2171,12 +2104,7 @@ def rank_index(scope: str) -> searchrank.Index:
                     st = p.stat()
                 except FileNotFoundError:
                     continue
-                sig = (
-                    (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
-                    if now_ns - st.st_mtime_ns >= _STAT_SETTLE_NS
-                    else None
-                )
-                present[p.name] = (p, sig)
+                present[p.name] = (p, settled_signature(st, now_ns))
 
             removed = [name for (k, name) in _rank_files if k == kind and name not in present]
             changed = [
@@ -2277,7 +2205,7 @@ def search(
     keep = None
     if prefix:
         def keep(name):
-            return name == prefix or name.startswith(prefix)
+            return name.startswith(prefix)
     return JSONResponse(do_search(q, limit, full, scope, mode, keep=keep))
 
 
@@ -2309,12 +2237,15 @@ def do_search(q: str, limit: int, full: int, scope: str, mode: str, keep=None) -
             if keep is not None and not keep(u.name):
                 continue
             hit = {
-                {"memory": "category", "doc": "doc", "skill": "skill"}[u.kind]: u.name,
+                _HIT_KEY[u.kind]: u.name,
                 "section": u.section,
                 "line": h.line + 1,
                 "score": round(h.score, 3),
                 "matched": h.matched,
             }
+            verified = verified_of(u.lines, u.start, u.end)
+            if verified:
+                hit["verified"] = verified
             if scope != "memory":
                 hit["kind"] = u.kind
             if full:
@@ -2326,21 +2257,20 @@ def do_search(q: str, limit: int, full: int, scope: str, mode: str, keep=None) -
                 break
         return hits
 
-    def scan(paths, kind):
-        for path in paths:
+    for kind in _RANK_KINDS[scope]:
+        for path, raw, _mtime in read_tree(_rank_dir(kind)):
             if keep is not None and not keep(path.stem):
                 continue
-            lines = path.read_text(encoding="utf-8").splitlines()
+            lines = raw.decode("utf-8").splitlines()
+            headers = None
             for i, line in enumerate(lines):
                 low = line.lower()
                 if not all(t in low for t in terms):
                     continue
-                if kind == "memory":
-                    hit = {"category": path.stem, "section": section_at(lines, i), "line": i + 1}
-                elif kind == "doc":
-                    hit = {"doc": path.stem, "section": section_at(lines, i), "line": i + 1}
-                else:
-                    hit = {"skill": path.stem, "section": section_at(lines, i), "line": i + 1}
+                if headers is None:
+                    headers = section_headers(lines)
+                hit = {_HIT_KEY[kind]: path.stem, "section": section_at(lines, i, headers),
+                       "line": i + 1}
                 if scope != "memory":
                     hit["kind"] = kind
                 if full:
@@ -2349,18 +2279,7 @@ def do_search(q: str, limit: int, full: int, scope: str, mode: str, keep=None) -
                     hit["snippet"] = line.strip()[:SNIPPET_CHARS]
                 hits.append(hit)
                 if len(hits) >= limit:
-                    return True
-        return False
-
-    if scope in ("memory", "all"):
-        if scan(sorted(DATA_DIR.glob("*.md")), "memory"):
-            return hits
-    if scope in ("docs", "all"):
-        if scan(sorted(DOCS_DIR.glob("*.md")), "doc"):
-            return hits
-    if scope in ("skills", "all"):
-        if scan(sorted(SKILLS_DIR.glob("*.md")), "skill"):
-            return hits
+                    return hits
     return hits
 
 
@@ -2418,6 +2337,21 @@ def history_of(rel: str, path: Path, limit: int) -> list:
     return out
 
 
+def diff_of(rel: str, rev: str, to: str) -> PlainTextResponse:
+    """Unified diff of one file between two revisions (default: up to HEAD).
+    A name that never existed is a 404, not an empty diff."""
+    to = to or "HEAD"
+    if not REV_RE.fullmatch(rev) or not (to == "HEAD" or REV_RE.fullmatch(to)):
+        raise HTTPException(status_code=400, detail="invalid rev")
+    res = git("diff", "--no-color", "--no-ext-diff", "--unified=2", rev, to, "--", rel,
+              check=False)
+    if res.returncode != 0:
+        raise HTTPException(status_code=404, detail="rev not found")
+    if not res.stdout and not history_of(rel, DATA_DIR / rel, 1):
+        raise HTTPException(status_code=404, detail="not found")
+    return PlainTextResponse(res.stdout)
+
+
 @app.get("/memory/{category}/history")
 def history(category: str, request: Request, limit: int = 50):
     check_auth(request)
@@ -2425,36 +2359,38 @@ def history(category: str, request: Request, limit: int = 50):
     return JSONResponse(history_of(path.name, path, limit))
 
 
+@app.get("/memory/{category}/links")
+def category_links(category: str, request: Request):
+    """What a rename or split of this category touches: the categories and docs
+    it links to, and the categories that link to it."""
+    check_auth(request)
+    path = validate_category(category)
+    links = {"links_to": [], "docs": [], "linked_from": []}
+    found = False
+    for other, raw, _mtime in read_tree(DATA_DIR):
+        text = raw.decode("utf-8")
+        refs = category_refs_of(text, other.stem)
+        if other == path:
+            found = True
+            links["links_to"], links["docs"] = refs, doc_refs_of(text)
+        elif category in refs:
+            links["linked_from"].append(other.stem)
+    if not found:
+        raise HTTPException(status_code=404, detail="not found")
+    return JSONResponse(links)
+
+
+@app.get("/memory/{category}/diff")
+def category_diff(category: str, request: Request, rev: str = "", to: str = ""):
+    check_auth(request)
+    return diff_of(validate_category(category).name, rev, to)
+
+
 @app.get("/memory/{category}")
 def get_category(category: str, request: Request, rev: str = "", section: str = ""):
     check_auth(request)
     path = validate_category(category)
-
-    if rev:
-        if not REV_RE.fullmatch(rev):
-            raise HTTPException(status_code=400, detail="invalid rev")
-        show = git("show", "%s:%s" % (rev, path.name), check=False)
-        if show.returncode != 0:
-            raise HTTPException(status_code=404, detail="rev or path not found")
-        headers = {"ETag": '"%s"' % blob_sha(show.stdout.encode("utf-8")), "X-Memory-Rev": rev}
-        if section:
-            return section_response(show.stdout, section, headers)
-        return PlainTextResponse(show.stdout, headers=headers)
-
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="not found")
-    # Hash the bytes ON DISK, not the decoded text. read_text() applies universal
-    # newline translation, so a file stored with CRLF is served as LF and hashes
-    # differently from what require_precondition() sees. The client then sends back
-    # a correct-looking ETag and every write 409s forever with no concurrent writer.
-    # This also restores the documented invariant that the ETag IS the git blob id.
-    # Found 2026-08-28 on infra-rpi4-ops, poisoned by a Windows-authored PUT.
-    raw = path.read_bytes()
-    body = raw.decode("utf-8")
-    headers = {"ETag": '"%s"' % blob_sha(raw)}
-    if section:
-        return section_response(body, section, headers)
-    return PlainTextResponse(body, headers=headers)
+    return read_entry(path, path.name, rev, section, section_response)
 
 
 @app.put("/memory/{category}")
@@ -2470,31 +2406,15 @@ async def put_category(
 
     def write():
         require_precondition(path, request)
-
         if section:
             new_text, heading_name = section_put_text(
                 path, section, raw_body, mode, rename_to,
                 "category '%s' does not exist; PUT it whole (without ?section) "
                 "first, then upsert into it" % category,
             )
-            path.write_bytes(new_text.encode("utf-8"))   # not write_text: os.linesep would reintroduce CRLF
-            out_body = new_text.encode("utf-8")
-            committed = git_commit(commit_subject("PUT", "%s#%s" % (category, heading_name), request))
-            return PlainTextResponse(
-                "OK", headers=commit_headers({"ETag": '"%s"' % blob_sha(out_body)}, committed)
-            )
-
-        existed = path.exists()
-        # Hash what we WROTE, not what arrived. Returning blob_sha(raw_body) after writing
-        # the normalised bytes hands the caller an ETag the write guard will reject on its
-        # very next request -- the original bug, reintroduced from the other end.
-        stored = normalise_body(raw_body)
-        path.write_bytes(stored)
-        committed = git_commit(commit_subject("PUT" if existed else "CREATE", category, request))
-
-        return PlainTextResponse(
-            "OK", headers=commit_headers({"ETag": '"%s"' % blob_sha(stored)}, committed)
-        )
+            return write_entry(request, path, new_text.encode("utf-8"),
+                               "%s#%s" % (category, heading_name))
+        return write_entry(request, path, normalise_body(raw_body), category)
 
     return await locked_write(write)
 
@@ -2504,33 +2424,11 @@ async def delete_category(category: str, request: Request, section: str = ""):
     check_write_auth(request)
     path = validate_category(category)
     refuse_readonly(category)
-
-    def write():
-        if not path.exists():
-            raise HTTPException(status_code=404, detail="not found")
-        require_precondition(path, request)
-
-        if section:
-            new_text = section_delete_text(
-                path, section,
-                "deleting section '%s' would leave '%s' empty; delete the whole "
-                "category instead (DELETE /memory/%s with no ?section)"
-                % (section, category, category),
-            )
-            path.write_bytes(new_text.encode("utf-8"))   # not write_text: os.linesep would reintroduce CRLF
-            committed = git_commit(commit_subject("DELETE", "%s#%s" % (category, section), request))
-            return PlainTextResponse(
-                "OK",
-                headers=commit_headers(
-                    {"ETag": '"%s"' % blob_sha(new_text.encode("utf-8"))}, committed
-                ),
-            )
-
-        path.unlink()
-        committed = git_commit(commit_subject("DELETE", category, request))
-        return PlainTextResponse("OK", headers=commit_headers({}, committed))
-
-    return await locked_write(write)
+    return await delete_entry(
+        request, path, category, section, section_delete_text,
+        "deleting section '%s' would leave '%s' empty; delete the whole "
+        "category instead (DELETE /memory/%s with no ?section)" % (section, category, category),
+    )
 
 
 # --------------------------------------------------------------------------
@@ -2554,33 +2452,10 @@ def list_docs(request: Request):
 @app.get("/docs/index")
 def doc_index(request: Request, prefix: str = ""):
     check_auth(request)   # not pass-reachable: it would list every doc's sections
-    out = []
-    paths = sorted(DOCS_DIR.glob("*.md"))
-    if prefix:
-        paths = [p for p in paths if p.stem == prefix or p.stem.startswith(prefix)]
-    for path in paths:
-        raw = path.read_bytes()   # blob sha of disk bytes, same as GET and the write guard
-        text = raw.decode("utf-8")
-        stat = path.stat()
-        title = path.stem
-        for line in text.splitlines():
-            m = TITLE_RE.match(line)
-            if m:
-                title = m.group(1)
-                break
-        out.append(
-            {
-                "doc": path.stem,
-                "bytes": stat.st_size,
-                "mtime": datetime.fromtimestamp(stat.st_mtime, timezone.utc)
-                .isoformat()
-                .replace("+00:00", "Z"),
-                "etag": blob_sha(raw),
-                "title": title,
-                "sections": sections_of(text),
-            }
-        )
-    return JSONResponse(out)
+    return JSONResponse(index_entries(DOCS_DIR, "doc", prefix, lambda slug, text: {
+        "title": title_of(text, slug),
+        "sections": sections_of(text),
+    }))
 
 
 @app.get("/docs/{slug}/history")
@@ -2590,31 +2465,17 @@ def doc_history(slug: str, request: Request, limit: int = 50):
     return JSONResponse(history_of("docs/%s.md" % slug, path, limit))
 
 
+@app.get("/docs/{slug}/diff")
+def doc_diff(slug: str, request: Request, rev: str = "", to: str = ""):
+    check_doc_auth(request, slug)
+    return diff_of("docs/" + validate_doc(slug).name, rev, to)
+
+
 @app.get("/docs/{slug}")
 def get_doc(slug: str, request: Request, rev: str = "", section: str = ""):
     check_doc_auth(request, slug)
     path = validate_doc(slug)
-
-    if rev:
-        if not REV_RE.fullmatch(rev):
-            raise HTTPException(status_code=400, detail="invalid rev")
-        show = git("show", "%s:docs/%s.md" % (rev, slug), check=False)
-        if show.returncode != 0:
-            raise HTTPException(status_code=404, detail="rev or path not found")
-        headers = {"ETag": '"%s"' % blob_sha(show.stdout.encode("utf-8")),
-                   "X-Memory-Rev": rev}
-        if section:
-            return section_response(show.stdout, section, headers)
-        return PlainTextResponse(show.stdout, headers=headers)
-
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="not found")
-    raw = path.read_bytes()   # see get_category: hash disk bytes, not decoded text
-    body = raw.decode("utf-8")
-    headers = {"ETag": '"%s"' % blob_sha(raw)}
-    if section:
-        return section_response(body, section, headers)
-    return PlainTextResponse(body, headers=headers)
+    return read_entry(path, "docs/" + path.name, rev, section, section_response)
 
 
 # --------------------------------------------------------------------------
@@ -2628,15 +2489,6 @@ def get_doc(slug: str, request: Request, rev: str = "", section: str = ""):
 # --------------------------------------------------------------------------
 
 WORKING_DOCS = "Working documents"
-
-
-def is_handoff_doc(slug: str, text: str) -> bool:
-    if "handoff" in slug:
-        return True
-    for line in text.splitlines():
-        if line.startswith("# "):
-            return "handoff" in line.lower()
-    return False
 
 
 def doc_is_bound(slug: str) -> bool:
@@ -2678,15 +2530,7 @@ def handoff_binding(slug: str, text: str, topic: str):
                 "protocol-roster" % topic
             ),
         )
-    lines = text.splitlines()
-    mask = fence_mask(lines)
-    title = slug
-    for i, line in enumerate(lines):
-        m = TITLE_RE.match(line)
-        if m and not mask[i]:
-            title = m.group(1)
-            break
-    bullet = "- [[doc:%s]] - %s" % (slug, title)
+    bullet = "- [[doc:%s]] - %s" % (slug, title_of(text, slug))
     cat_lines = cat_path.read_text(encoding="utf-8").splitlines()
     bounds = find_section_bounds(cat_lines, WORKING_DOCS)
     if bounds is None:
@@ -2706,6 +2550,13 @@ async def put_doc(
     rec = check_doc_auth(request, slug, write=True)
     path = validate_doc(slug)
     if rec is not None:
+        if topic:
+            # the link is a write to /memory, which no pass may touch
+            raise HTTPException(
+                status_code=403,
+                detail="a pass cannot use topic: it covers docs only. Link the doc from "
+                       "its category first (memory_edit), then upload without topic",
+            )
         body = await read_capped_body(request, PASS_MAX_BODY)
     else:
         body = await request.body()   # see put_category: body before precondition
@@ -2715,38 +2566,21 @@ async def put_doc(
             # revoked or expired while the body was uploading
             raise HTTPException(status_code=401, detail="pass expired or revoked mid-request")
         require_precondition(path, request)
-
+        target = "doc %s" % slug
         if section:
             new_text, heading_name = section_put_text(
                 path, section, body, mode, rename_to,
                 "doc '%s' does not exist; PUT it whole (without ?section) first, "
                 "then upsert into it" % slug,
             )
-            link = handoff_binding(slug, new_text, topic)
-            path.write_bytes(new_text.encode("utf-8"))   # not write_text: os.linesep would reintroduce CRLF
-            out_body = new_text.encode("utf-8")
-            target = "doc %s#%s" % (slug, heading_name)
-            if link:
-                link[0].write_bytes(link[1].encode("utf-8"))
-                target += " (+link in %s)" % topic
-            committed = git_commit(commit_subject("PUT", target, request))
-            return PlainTextResponse(
-                "OK", headers=commit_headers({"ETag": '"%s"' % blob_sha(out_body)}, committed)
-            )
-
-        existed = path.exists()
-        stored = normalise_body(body)      # see put_category: hash what we wrote
-        link = handoff_binding(slug, stored.decode("utf-8"), topic)
-        path.write_bytes(stored)
-        target = "doc %s" % slug
+            data = new_text.encode("utf-8")
+            target += "#%s" % heading_name
+        else:
+            data = normalise_body(body)
+        link = handoff_binding(slug, data.decode("utf-8"), topic)
         if link:
-            link[0].write_bytes(link[1].encode("utf-8"))
             target += " (+link in %s)" % topic
-        committed = git_commit(commit_subject("PUT" if existed else "CREATE", target, request))
-
-        return PlainTextResponse(
-            "OK", headers=commit_headers({"ETag": '"%s"' % blob_sha(stored)}, committed)
-        )
+        return write_entry(request, path, data, target, link=link)
 
     return await locked_write(write)
 
@@ -2754,36 +2588,11 @@ async def put_doc(
 @app.delete("/docs/{slug}")
 async def delete_doc(slug: str, request: Request, section: str = ""):
     check_write_auth(request)
-    path = validate_doc(slug)
-
-    def write():
-        if not path.exists():
-            raise HTTPException(status_code=404, detail="not found")
-        require_precondition(path, request)
-
-        if section:
-            new_text = section_delete_text(
-                path, section,
-                "deleting section '%s' would leave doc '%s' empty; delete the "
-                "whole doc instead (DELETE /docs/%s with no ?section)"
-                % (section, slug, slug),
-            )
-            path.write_bytes(new_text.encode("utf-8"))   # not write_text: os.linesep would reintroduce CRLF
-            committed = git_commit(
-                commit_subject("DELETE", "doc %s#%s" % (slug, section), request)
-            )
-            return PlainTextResponse(
-                "OK",
-                headers=commit_headers(
-                    {"ETag": '"%s"' % blob_sha(new_text.encode("utf-8"))}, committed
-                ),
-            )
-
-        path.unlink()
-        committed = git_commit(commit_subject("DELETE", "doc %s" % slug, request))
-        return PlainTextResponse("OK", headers=commit_headers({}, committed))
-
-    return await locked_write(write)
+    return await delete_entry(
+        request, validate_doc(slug), "doc %s" % slug, section, section_delete_text,
+        "deleting section '%s' would leave doc '%s' empty; delete the "
+        "whole doc instead (DELETE /docs/%s with no ?section)" % (section, slug, slug),
+    )
 
 
 # --------------------------------------------------------------------------
@@ -2804,36 +2613,10 @@ def list_skills(request: Request):
 @app.get("/skills/index")
 def skills_index(request: Request, prefix: str = ""):
     check_auth(request)
-    out = []
-    paths = sorted(SKILLS_DIR.glob("*.md"))
-    if prefix:
-        paths = [p for p in paths if p.stem == prefix or p.stem.startswith(prefix)]
-    for path in paths:
-        raw = path.read_bytes()   # blob sha of disk bytes, same as GET and the write guard
-        text = raw.decode("utf-8")
-        stat = path.stat()
-        out.append(
-            {
-                "domain": path.stem,
-                "bytes": stat.st_size,
-                "mtime": datetime.fromtimestamp(stat.st_mtime, timezone.utc)
-                .isoformat()
-                .replace("+00:00", "Z"),
-                "etag": blob_sha(raw),
-                "sections": [
-                    {
-                        "id": rec["id"],
-                        "title": rec["title"],
-                        "status": rec["status"],
-                        "refs": rec["refs"],
-                        "uses": rec["uses"],
-                        "last_used": rec["last_used"],
-                    }
-                    for rec in skill_sections_of(text)
-                ],
-            }
-        )
-    return JSONResponse(out)
+    keys = ("id", "title", "status", "refs", "uses", "last_used")
+    return JSONResponse(index_entries(SKILLS_DIR, "domain", prefix, lambda _domain, text: {
+        "sections": [{k: rec[k] for k in keys} for rec in skill_sections_of(text)],
+    }))
 
 
 @app.get("/skills/backlinks")
@@ -2890,31 +2673,17 @@ def skill_history(domain: str, request: Request, limit: int = 50):
     return JSONResponse(history_of("skills/%s.md" % domain, path, limit))
 
 
+@app.get("/skills/{domain}/diff")
+def skill_diff(domain: str, request: Request, rev: str = "", to: str = ""):
+    check_auth(request)
+    return diff_of("skills/" + validate_skill(domain).name, rev, to)
+
+
 @app.get("/skills/{domain}")
 def get_skill(domain: str, request: Request, rev: str = "", section: str = ""):
     check_auth(request)
     path = validate_skill(domain)
-
-    if rev:
-        if not REV_RE.fullmatch(rev):
-            raise HTTPException(status_code=400, detail="invalid rev")
-        show = git("show", "%s:skills/%s.md" % (rev, domain), check=False)
-        if show.returncode != 0:
-            raise HTTPException(status_code=404, detail="rev or path not found")
-        headers = {"ETag": '"%s"' % blob_sha(show.stdout.encode("utf-8")),
-                   "X-Memory-Rev": rev}
-        if section:
-            return skill_section_response(show.stdout, section, headers)
-        return PlainTextResponse(show.stdout, headers=headers)
-
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="not found")
-    raw = path.read_bytes()   # see get_category: hash disk bytes, not decoded text
-    body = raw.decode("utf-8")
-    headers = {"ETag": '"%s"' % blob_sha(raw)}
-    if section:
-        return skill_section_response(body, section, headers)
-    return PlainTextResponse(body, headers=headers)
+    return read_entry(path, "skills/" + path.name, rev, section, skill_section_response)
 
 
 @app.put("/skills/{domain}")
@@ -2925,30 +2694,13 @@ async def put_skill(domain: str, request: Request, section: str = ""):
 
     def write():
         require_precondition(path, request)
-
         if section:
-            existed = path.exists()
             new_text, sid = skill_section_put_text(path, section, raw_body)
-            path.write_bytes(new_text.encode("utf-8"))   # not write_text: os.linesep would reintroduce CRLF
-            out_body = new_text.encode("utf-8")
-            committed = git_commit(
-                commit_subject("PUT" if existed else "CREATE",
-                               "skill %s#%s" % (domain, sid), request)
-            )
-            return PlainTextResponse(
-                "OK", headers=commit_headers({"ETag": '"%s"' % blob_sha(out_body)}, committed)
-            )
-
-        existed = path.exists()
+            return write_entry(request, path, new_text.encode("utf-8"),
+                               "skill %s#%s" % (domain, sid))
         stored = normalise_body(raw_body)
         validate_skill_headings(stored)
-        path.write_bytes(stored)
-        committed = git_commit(
-            commit_subject("PUT" if existed else "CREATE", "skill %s" % domain, request)
-        )
-        return PlainTextResponse(
-            "OK", headers=commit_headers({"ETag": '"%s"' % blob_sha(stored)}, committed)
-        )
+        return write_entry(request, path, stored, "skill %s" % domain)
 
     return await locked_write(write)
 
@@ -2956,36 +2708,11 @@ async def put_skill(domain: str, request: Request, section: str = ""):
 @app.delete("/skills/{domain}")
 async def delete_skill(domain: str, request: Request, section: str = ""):
     check_write_auth(request)
-    path = validate_skill(domain)
-
-    def write():
-        if not path.exists():
-            raise HTTPException(status_code=404, detail="not found")
-        require_precondition(path, request)
-
-        if section:
-            new_text = skill_section_delete_text(
-                path, section,
-                "deleting skill section '%s' would leave domain '%s' empty; "
-                "delete the whole domain instead (DELETE /skills/%s with no "
-                "?section)" % (section, domain, domain),
-            )
-            path.write_bytes(new_text.encode("utf-8"))   # not write_text: os.linesep would reintroduce CRLF
-            committed = git_commit(
-                commit_subject("DELETE", "skill %s#%s" % (domain, section), request)
-            )
-            return PlainTextResponse(
-                "OK",
-                headers=commit_headers(
-                    {"ETag": '"%s"' % blob_sha(new_text.encode("utf-8"))}, committed
-                ),
-            )
-
-        path.unlink()
-        committed = git_commit(commit_subject("DELETE", "skill %s" % domain, request))
-        return PlainTextResponse("OK", headers=commit_headers({}, committed))
-
-    return await locked_write(write)
+    return await delete_entry(
+        request, validate_skill(domain), "skill %s" % domain, section, skill_section_delete_text,
+        "deleting skill section '%s' would leave domain '%s' empty; delete the whole "
+        "domain instead (DELETE /skills/%s with no ?section)" % (section, domain, domain),
+    )
 
 
 # --------------------------------------------------------------------------
@@ -3038,13 +2765,8 @@ elif GRAB_URL:
         or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".grab.key"),
         _grab_budget)
 
-mcp = mcpserver.Server(app, TOKEN, sections_of, VAULT,
-                       os.environ.get("MEMORY_PUBLIC_URL", "").rstrip("/"),
-                       sorted(READONLY_CATEGORIES),
-                       find_section_bounds=find_section_bounds,
-                       fence_mask=fence_mask,
-                       section_headers=section_headers,
-                       grab=GRABBER)
+mcp = mcpserver.Server(app, TOKEN, VAULT, os.environ.get("MEMORY_PUBLIC_URL", "").rstrip("/"),
+                       sorted(READONLY_CATEGORIES), grab=GRABBER)
 
 
 ds_scoped = dstokens.Scoped(mcp, dstore, do_search, mcpserver.ToolError, mcpserver.TOOLS)
@@ -3329,8 +3051,9 @@ async def oauth_register(request: Request):
     if not register_throttle.allow(key):
         return JSONResponse({"error": "slow_down"}, status_code=429)
     register_throttle.record(key)   # every registration counts, not just failures
+    raw = await read_capped_body(request, ANON_MAX_BODY)
     try:
-        meta = json.loads(await request.body())
+        meta = json.loads(raw)
     except Exception:
         return oauth_json_error(mcpoauth.OAuthError("invalid_client_metadata",
                                                     "body must be JSON"))
@@ -3462,7 +3185,8 @@ async def oauth_authorize_post(request: Request):
     if not info or not info.fresh(RECENT_AUTH_SECONDS):
         return authz_page("Signed out", "<h1>Your session expired</h1><p>Go back to "
                           "Claude and connect again.</p>", 401)
-    form = urllib.parse.parse_qs((await request.body()).decode("utf-8", "replace"))
+    raw = await read_capped_body(request, ANON_MAX_BODY)
+    form = urllib.parse.parse_qs(raw.decode("utf-8", "replace"))
     p = {k: (form.get(k) or [""])[0] for k in AUTHZ_FIELDS}
     client, err = authz_validate(request, p)
     if err:
@@ -3489,7 +3213,8 @@ async def oauth_token(request: Request):
     key = webauth.client_key(request)
     if not token_throttle.allow(key):
         return JSONResponse({"error": "slow_down"}, status_code=429)
-    form = urllib.parse.parse_qs((await request.body()).decode("utf-8", "replace"))
+    raw = await read_capped_body(request, ANON_MAX_BODY)
+    form = urllib.parse.parse_qs(raw.decode("utf-8", "replace"))
     f = {k: v[0] for k, v in form.items() if v}
     resource = (f.get("resource") or "").rstrip("/")
     if resource and resource != mcp_resource(request):

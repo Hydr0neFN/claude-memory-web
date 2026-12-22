@@ -125,7 +125,7 @@ st, _, _ = req("POST", "/mcp", {"jsonrpc": "2.0", "method": "notifications/initi
 check("notification -> 202", st, 202)
 st, _, out = rpc(TOKEN, "tools/list")
 names = [t["name"] for t in out["result"]["tools"]]
-check("12 tools", len(names), 12)
+check("14 tools", len(names), 14)
 st, _, out = rpc(TOKEN, "nope/nope")
 check("unknown method -> -32601", out["error"]["code"], -32601)
 
@@ -230,7 +230,7 @@ try:
     rest_put("zz-mcp11-doc", "# doc\n\n## A\nzzneedle doc\n", "docs")
 
     st, _, out = rpc(TOKEN, "initialize", {"protocolVersion": "2025-06-18"})
-    check("initialize reports 1.2.0", out["result"]["serverInfo"]["version"], "1.2.0")
+    check("initialize reports 1.3.0", out["result"]["serverInfo"]["version"], "1.3.0")
     check("instructions name memory_edit", "memory_edit" in out["result"]["instructions"])
     st, _, out = rpc(TOKEN, "tools/list")
     tools = [t["name"] for t in out["result"]["tools"]]
@@ -349,8 +349,7 @@ try:
     rest_put("zz-mcp11-doc", "# doc\n\n## A\nzzneedle doc\n", "docs")
 
     # search full=true cap at 40,000 chars
-    cap_srv = mcpserver.Server(None, "", lambda _t: [], "test",
-                               section_headers=lambda lines: [])
+    cap_srv = mcpserver.Server(None, "", "test")
     big_hits = [
         {"category": "cat-a", "section": "One", "body": "x" * 25000},
         {"category": "cat-b", "section": "Two", "body": "y" * 25000},

@@ -47,7 +47,6 @@ One uvicorn worker per instance is assumed (as for passes.py).
 """
 import asyncio
 import fnmatch
-import hashlib
 import hmac
 import json
 import re
@@ -56,6 +55,8 @@ import sys
 import threading
 import time
 from collections import OrderedDict
+
+from storeio import hash_secret
 
 PREFIX = "dst_"
 DEFAULT_TTL = 600
@@ -70,6 +71,8 @@ MIN_PREFIX = 3
 GLOB_RE = re.compile(r"^[a-z0-9*:-]{1,64}$")
 JOB_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,39}$")
 NAME_RE = re.compile(r"^[a-z0-9-]{1,64}$")
+# What an audit key may look like: a category name, or a refused argument.
+AUDIT_KEY_RE = re.compile(r"^(?:(?:namespace|scope)=)?[a-z0-9-]{1,64}$")
 MAX_AUDIT_NAMES = 300   # distinct names kept per audit bucket
 
 READ_TOOLS = ("memory_list", "memory_index", "memory_search", "memory_get")
@@ -100,10 +103,6 @@ their sections. There is no write path.
 
 class TokenError(ValueError):
     pass
-
-
-def _hash(secret: str) -> str:
-    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 
 
 def _check_globs(label: str, globs, limit: int, minimum: int, broad_ok: bool) -> list:
@@ -182,7 +181,7 @@ class TokenStore:
                    "allow": allow, "deny": deny, "ttl": ttl,
                    "created": now, "expires": now + ttl,
                    "audit": {"calls": 0, "read": {}, "denied": {}, "refused_tools": {}}}
-            self._live[_hash(secret)] = rec
+            self._live[hash_secret(secret)] = rec
             return secret, self.public(rec, now)
 
     def verify(self, secret: str):
@@ -190,7 +189,7 @@ class TokenStore:
         the lease: only renew() extends it."""
         if not isinstance(secret, str) or not secret.startswith(PREFIX):
             return None
-        h = _hash(secret)
+        h = hash_secret(secret)
         now = self._clock()
         with self._lock:
             self._prune(now)
@@ -247,7 +246,7 @@ class TokenStore:
                         # well-formed names get their own entry up to the cap; junk
                         # or overflow only bumps a counter, so a token cannot push
                         # a real attempt out of its own audit with made-up names
-                        if not NAME_RE.fullmatch(key) and bucket != "refused_tools":
+                        if not AUDIT_KEY_RE.fullmatch(key) and bucket != "refused_tools":
                             key = "(malformed)"
                         elif key not in d and len(d) >= MAX_AUDIT_NAMES - 1:
                             key = "(overflow)"
@@ -316,6 +315,7 @@ class Scoped:
         props.pop("detail", None)
         if t["name"] == "memory_get":
             props.pop("rev", None)
+            props.pop("links", None)     # it would name hidden categories
         t["description"] = DESCRIPTIONS[t["name"]]
         return t
 
@@ -353,7 +353,13 @@ class Scoped:
                 raise self.ToolError("revisions are not available to this job")
             safe = {"name": cat, "namespace": "memory", "section": args.get("section"),
                     "outline": bool(args.get("outline")), "full": bool(args.get("full"))}
-            text = await self.server.call("memory_get", safe, "ds " + rec["job"])
+            try:
+                text = await self.server.call("memory_get", safe, "ds " + rec["job"])
+            except self.ToolError as exc:
+                if getattr(exc, "missing_name", None) is None:
+                    raise
+                # the server's own text suggests close names, hidden ones included
+                raise self.ToolError("not found: %s" % cat) from None
             self.store.note(tid, "read", cat)
             _log("%s job=%s get %r" % (tid, rec["job"], cat))
             return text
