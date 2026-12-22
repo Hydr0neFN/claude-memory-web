@@ -12,14 +12,18 @@
 | `apikeys.py` | `$APP_DIR/apikeys.py` | 具名稱、可撤銷的 bearer 金鑰，由瀏覽器簽發 |
 | `passkeys.py` | `$APP_DIR/passkeys.py` | passkey（WebAuthn）儲存與檢查；唯一需要 `cryptography` 的模組 |
 | `requirements.txt` | — | 四個執行階段套件，供 `pip install -r` 使用 |
-| `mcpserver.py` | `$APP_DIR/mcpserver.py` | `/mcp`：JSON-RPC 分派與十二個工具 |
+| `mcpserver.py` | `$APP_DIR/mcpserver.py` | `/mcp`：JSON-RPC 分派與十四個工具 |
 | `mcpoauth.py` | `$APP_DIR/mcpoauth.py` | `/mcp` 的 OAuth 2.1 伺服器：註冊、授權碼、授權記錄 |
 | `web/` | `$APP_DIR/web/` | `index.html`、`app.css`、`app.js`、`md.js`、`diff.js` |
+| `mdsections.py` | `$APP_DIR/` | 解析 markdown 標題與連結，整個服務共用這一份 |
+| `storeio.py` | `$APP_DIR/` | 檔案一次換上（atomic replace）、憑證 JSON 檔、密鑰雜湊 |
+| `vaultlint.py` | `$APP_DIR/` | `/memory/lint` 的完整性檢查 |
 | `passes.py`、`dstokens.py` | `$APP_DIR/` | 短效的 docs pass；唯讀的 `dst_` token |
 | `searchrank.py`、`grabclient.py` | `$APP_DIR/` | BM25 段落排名；`memory_grab` 的用戶端 |
 | `replflag.py` | `$APP_DIR/` | 節點被標成唯讀時擋下寫入（[複寫](../replication/README.md)） |
 | `test-web.sh` | `$APP_DIR/test-web.sh` | 伺服器測試套件，於主機上執行 |
 | `tests/` | `$APP_DIR/tests/` | 單元測試：`test_webauth.py`（離線）、`test_etag_crlf.py`；`test_passkeys.py`（離線）；`test_mcp_live.py` 針對執行中的應用程式測試完整連接器流程；`test_passkeys_live.py` 以軟體驗證器對 passkey 做同樣的事；`test_isolation_live.py` 驗證兩個執行個體會相互拒絕彼此的憑證 |
+| `deploy.sh` | — | 把程式複製到主機並重啟，起不來就還原舊版 |
 | `devstub.py` | — | 本地 UI 開發用的假後端，僅限開發使用 |
 | `rendertest.js` | — | 針對 `md.js`、`diff.js`、`nav.js`、`passkey.js` 的檢查，僅限開發使用 |
 | `fixtures/` | — | 供算繪測試使用的合成語料庫 |
@@ -32,6 +36,7 @@ python devstub.py     # serves web/ on :8123 with a fake API, no token needed
 node rendertest.js    # markdown + diff checks
 python tests/test_webauth.py   # sessions, keyver, PKCE state, allowlist; no network
 python tests/test_apikeys.py   # minting, verifying, revoking; no network
+python tests/test_store_integrity.py  # atomic writes, scopes, lint, diff; no network
 python tests/test_passkeys.py  # WebAuthn checks, store, challenge cookie; no network
 ```
 

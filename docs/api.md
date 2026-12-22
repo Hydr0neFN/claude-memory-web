@@ -53,3 +53,25 @@ category to change one line and hand-roll a whole-file patch to write it back.
 A body whose heading does not match the section is a `400`, never an implicit
 rename, because a silent rename would break every existing reference to the old
 name.
+
+## Finding out what is wrong, and what changed
+
+- `GET /memory/lint` (`memory_lint`, and the Health page) checks what no single
+  write can see: broken `[[links]]`, roster lines without a category and the
+  reverse, duplicate headings, unbound handoff docs, malformed or future
+  `verified:` dates, categories over 20 KB, and files a failed commit left out of
+  git. `&checks=a,b` and `&prefix=` narrow it. It reports and never repairs.
+- `GET /{namespace}/{name}/diff?rev=<sha>` is the unified diff from that revision
+  to the last commit, or to `&to=<sha>` (`memory_history` with `diff`).
+- `GET /memory/{category}/links` lists what a category links to and what links to
+  it: read it before a rename, split or delete (`memory_get` with `links`).
+
+Over MCP, `memory_get_many` reads up to 20 targets under one size budget, and
+`memory_edit` takes `edits`: several changes to one file, all or nothing, in one
+commit. Ranked hits show their section's `verified` date. After a write to a
+category the answer names lines elsewhere that hold most of the same words, so a
+duplicate is seen when it is made. It is advice; the write has already happened.
+
+Files are replaced atomically, so a read during a write gets the old text or the
+new one. If git fails, the write still answers `200` with `X-Memory-Commit:
+failed`; the MCP tools and the web UI both say so.

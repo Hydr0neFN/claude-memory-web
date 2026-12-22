@@ -4,27 +4,27 @@
 
 ## Deploy
 
-No packaging step; it is scp and a restart. Set these to your own values:
+No packaging step: `deploy.sh` copies the tracked code over ssh.
 
 ```bash
-PI_HOST=root@your-pi.local          # wherever the service runs
-APP_DIR=/opt/claude-memory          # its install directory
-SVC_USER=claudemem                  # the unprivileged user it runs as
-
-ssh $PI_HOST "mkdir -p /tmp/memweb/web"
-PY="main.py webauth.py passkeys.py apikeys.py mcpserver.py mcpoauth.py passes.py \
-    dstokens.py searchrank.py grabclient.py replflag.py manage_auth.py"
-scp $PY requirements.txt test-web.sh $PI_HOST:/tmp/memweb/
-scp web/* $PI_HOST:/tmp/memweb/web/
-ssh $PI_HOST "cd $APP_DIR \
-  && cp -a main.py main.py.bak-\$(date +%F) \
-  && $APP_DIR/venv/bin/pip install -q -r /tmp/memweb/requirements.txt \
-  && install -o \$SVC_USER -g \$SVC_USER -m 644 /tmp/memweb/*.py . \
-  && install -o \$SVC_USER -g \$SVC_USER -m 644 /tmp/memweb/web/* web/ \
-  && systemctl restart claude-memory && ./test-web.sh"
+./deploy.sh root@your-pi.local /opt/claude-memory claudemem claude-memory
+#           ssh host           install directory  owner     units to restart
 ```
 
-Rollback is `cp -a main.py.bak-<date> main.py && systemctl restart claude-memory`.
+It takes every tracked top-level `*.py`, so a new module cannot be left behind.
+The new code is imported once on the host before the live files are replaced,
+and the old code comes back when a unit does not stay up. Name every unit that
+shares the directory; name none on a standby. New Python packages are not
+installed for you: `venv/bin/pip install -r requirements.txt`. Then run
+`test-web.sh` on the host.
+
+The previous code stays in `.rollback/<timestamp>.tgz`. Restore all of it, never
+one file: the modules depend on each other.
+
+```bash
+tar xzf .rollback/<timestamp>.tgz -C /opt/claude-memory && systemctl restart claude-memory
+```
+
 Category writes are git-committed in `data/`, so a bad edit is recoverable via
 `/memory/{cat}/history` and `?rev=<sha>`.
 

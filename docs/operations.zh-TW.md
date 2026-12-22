@@ -4,27 +4,22 @@
 
 ## 部署
 
-不用打包，scp 上去再重啟服務就行。下面三個變數請換成你自己的值：
+不用打包，`deploy.sh` 會透過 ssh 把 git 追蹤的程式複製過去。
 
 ```bash
-PI_HOST=root@your-pi.local          # wherever the service runs
-APP_DIR=/opt/claude-memory          # its install directory
-SVC_USER=claudemem                  # the unprivileged user it runs as
-
-ssh $PI_HOST "mkdir -p /tmp/memweb/web"
-PY="main.py webauth.py passkeys.py apikeys.py mcpserver.py mcpoauth.py passes.py \
-    dstokens.py searchrank.py grabclient.py replflag.py manage_auth.py"
-scp $PY requirements.txt test-web.sh $PI_HOST:/tmp/memweb/
-scp web/* $PI_HOST:/tmp/memweb/web/
-ssh $PI_HOST "cd $APP_DIR \
-  && cp -a main.py main.py.bak-\$(date +%F) \
-  && $APP_DIR/venv/bin/pip install -q -r /tmp/memweb/requirements.txt \
-  && install -o \$SVC_USER -g \$SVC_USER -m 644 /tmp/memweb/*.py . \
-  && install -o \$SVC_USER -g \$SVC_USER -m 644 /tmp/memweb/web/* web/ \
-  && systemctl restart claude-memory && ./test-web.sh"
+./deploy.sh root@your-pi.local /opt/claude-memory claudemem claude-memory
+#           ssh host           install directory  owner     units to restart
 ```
 
-要回滾，執行 `cp -a main.py.bak-<date> main.py && systemctl restart claude-memory`。分類的每次寫入都會在 `data/` 裡做 git commit，所以改壞了也能從 `/memory/{cat}/history` 和 `?rev=<sha>` 救回來。
+最上層的 `*.py` 只要有追蹤就會一起送，新增的模組不會漏掉。換掉線上檔案之前，會先在主機上試著 import 一次新程式；服務起不來就自動還原舊版。共用這個目錄的 unit 要全部列出來；standby 主機則一個都不要列。Python 套件要自己裝：`venv/bin/pip install -r requirements.txt`。最後在主機上跑 `test-web.sh`。
+
+舊版程式留在 `.rollback/<timestamp>.tgz`。要還原就整包還原，不要只換單一檔案，因為模組之間互相依賴。
+
+```bash
+tar xzf .rollback/<timestamp>.tgz -C /opt/claude-memory && systemctl restart claude-memory
+```
+
+分類的每次寫入都會在 `data/` 裡做 git commit，所以改壞了也能從 `/memory/{cat}/history` 和 `?rev=<sha>` 救回來。
 
 發佈 JS 或 CSS 時，記得調高 `index.html` 裡 `<script>`/`<link>` 標籤的 `?v=` 參數，不然瀏覽器會一直用舊的快取檔。
 

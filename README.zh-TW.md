@@ -30,7 +30,7 @@ flowchart LR
 
 ## 連接 Claude (MCP)
 
-`POST /mcp` 是一個 MCP 伺服器（Streamable HTTP、無狀態、純 JSON），有十二個工具：`memory_list`、`memory_index`、`memory_search`、`memory_get`、`memory_write`、`memory_edit`、`memory_delete`、`memory_history`、`memory_pins`、`memory_recent`、`memory_issue_pass`、`memory_revoke_pass`。設了 `MEMORY_GRAB_URL` 會多第十三個 `memory_grab`：交給另一個服務挑出剛好能回答問題的那幾行，挑不了就退回排名搜尋。用戶端什麼都不用裝。
+`POST /mcp` 是一個 MCP 伺服器（Streamable HTTP、無狀態、純 JSON），有十四個工具：`memory_list`、`memory_index`、`memory_search`、`memory_get`、`memory_get_many`、`memory_lint`、`memory_write`、`memory_edit`、`memory_delete`、`memory_history`、`memory_pins`、`memory_recent`、`memory_issue_pass`、`memory_revoke_pass`。設了 `MEMORY_GRAB_URL` 會多第十三個 `memory_grab`：交給另一個服務挑出剛好能回答問題的那幾行，挑不了就退回排名搜尋。用戶端什麼都不用裝。
 
 - **claude.ai 和 Claude App：** Settings → Connectors → Add custom connector，URL 填 `https://<host>/mcp`。用 Google 或 GitHub 登入後按 Allow。連線會列在網頁的 MCP 頁面（`/#/keys`），也在那裡中斷。
 - **Claude Code：** 在同一頁簽一把金鑰，指令會直接組好給你：
