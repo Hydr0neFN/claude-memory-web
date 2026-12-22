@@ -7,8 +7,8 @@
 # which is what makes the run repeatable.
 #
 # Another instance on the same box (README "Running several instances"):
-#   D=/var/lib/claude-memory/dad
-#   MEMORY_SERVICE=claude-memory@dad MEMORY_ENV_FILE=$D/.env \
+#   D=/var/lib/claude-memory/second
+#   MEMORY_SERVICE=claude-memory@second MEMORY_ENV_FILE=$D/.env \
 #   MEMORY_AUTH_FILE=$D/auth.json MEMORY_KEYS_FILE=$D/apikeys.json \
 #   MEMORY_DATA_DIR=$D/data ./test-web.sh http://127.0.0.1:8788
 set -u

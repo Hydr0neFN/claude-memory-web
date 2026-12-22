@@ -91,7 +91,8 @@ def _config():
                         "in ~/.claude.json")
     base = re.sub(r"/mcp/?$", "", url.rstrip("/"))
     host = urllib.parse.urlparse(base).hostname or ""
-    vault = "dad" if host.startswith("dad-") else "yu-i"
+    # "<name>-<service>.<domain>" is another instance; the owner's host has no "-" in its first label
+    vault = "other" if "-" in host.split(".")[0] else "yu-i"
     return base, auth, vault
 
 

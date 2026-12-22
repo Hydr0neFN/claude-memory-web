@@ -2,7 +2,7 @@
 
 The fw13 grabber (vault-advisor behind llm-gate) answers a question with the vault lines
 that answer it: embeddings + rerank + a small LLM pick, over a nightly export of this
-vault. fw13 is off when the owner is away from home and busy in its rush mode, so a
+vault. fw13 can be off, or busy in its rush mode, so a
 heartbeat keeps one state and a call decides at once:
 
     ready  health answers, the LLM is available, the grab breaker is closed -> grab

@@ -11,7 +11,7 @@ several instances"):
 
     python3 tests/test_isolation_live.py \\
         http://127.0.0.1:8787=/opt/claude-memory/.env=https://memory.example \\
-        http://127.0.0.1:8788=/var/lib/claude-memory/dad/.env=https://dad-memory.example
+        http://127.0.0.1:8788=/var/lib/claude-memory/second/.env=https://second-memory.example
 
 Each argument is BASE=ENV_FILE=PUBLIC_URL; PUBLIC_URL is the instance's
 MEMORY_PUBLIC_URL (the OAuth resource and the Origin its consent POST expects).

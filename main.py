@@ -2861,7 +2861,7 @@ async def delete_skill(domain: str, request: Request, section: str = ""):
 # mcpoauth.py for the why; the routes only translate HTTP.
 # --------------------------------------------------------------------------
 
-# Whose store this is ("owner", "dad", ...). Named in /mcp's serverInfo and
+# Whose store this is ("owner", "second", ...). Named in /mcp's serverInfo and
 # instructions, the list/index tool output and the consent page, so a model
 # or a person can always tell which vault a connector points at.
 VAULT = os.environ.get("MEMORY_INSTANCE_NAME") or "owner"
@@ -2887,7 +2887,7 @@ CONSENT_LABEL = os.environ.get("MEMORY_CONSENT_LABEL", "")
 
 # memory_grab (README "memory_grab"): the fw13 grabber behind llm-gate. A grab
 # service answers from one vault's export, so each instance gets its own service
-# and key (dad: the gate's vault2 class). Unset MEMORY_GRAB_URL leaves this instance without the
+# and key (second: the gate's vault2 class). Unset MEMORY_GRAB_URL leaves this instance without the
 # tool. MEMORY_GRAB_KEY_FILE holds llm-gate's vault-only key (default .grab.key
 # next to main.py); MEMORY_GRAB_BUDGET_S caps one grab call (default 8 s).
 GRAB_URL = os.environ.get("MEMORY_GRAB_URL", "").strip()

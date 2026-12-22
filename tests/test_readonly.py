@@ -41,8 +41,8 @@ os.environ.update({
     "MEMORY_OAUTH_FILE": str(TMP / "mcpoauth.json"),
     "MEMORY_MIN_CLIENT_FILE": str(TMP / "min-client"),
     "MEMORY_FLAG_DIR": str(TMP),
-    "MEMORY_INSTANCE_NAME": "dad",
-    "MEMORY_PUBLIC_URL": "https://dad.test",   # the OAuth grant's resource is bound to it
+    "MEMORY_INSTANCE_NAME": "second",
+    "MEMORY_PUBLIC_URL": "https://second.test",   # the OAuth grant's resource is bound to it
     "MEMORY_READONLY_CATEGORIES": " protocol , ",
 })
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -118,7 +118,7 @@ check("protocol-roster stays writable", st, 200)
 # comes back as an isError result carrying the route's detail.
 import base64, hashlib  # noqa: E401,E402
 REDIRECT = "https://claude.ai/api/mcp/auth_callback"
-RESOURCE = "https://dad.test/mcp"
+RESOURCE = "https://second.test/mcp"
 cid = main.oauth.register({"client_name": "ro-test", "redirect_uris": [REDIRECT]})["client_id"]
 verifier = "v" * 50
 challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()

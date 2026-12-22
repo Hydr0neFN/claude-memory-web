@@ -260,7 +260,7 @@ async def idle_run():
 
 check("idle: the heartbeat stops and the state resets", asyncio.run(idle_run()), (True, "unknown"))
 
-plain = mcpserver.Server(main.app, TOKEN, main.sections_of, "dad")
+plain = mcpserver.Server(main.app, TOKEN, main.sections_of, "second")
 names = [t["name"] for t in rpc(plain, "tools/list")["result"]["tools"]]
 check("instance without a grabber: no memory_grab", "memory_grab" in names, False)
 out = rpc(plain, "tools/call", {"name": "memory_grab", "arguments": {"question": "x"}})

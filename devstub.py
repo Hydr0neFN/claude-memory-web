@@ -53,17 +53,17 @@ STORE["general"] = ("## Scratch\n<!-- verified: 2020-01-01 -->\n\n- deliberately
 STORE["conflict-me"] = "## Notes\n\n- shared line\n- THEIR line\n- another shared line\n"
 STORE["big-one"] = "## Huge\n\n" + ("- filler line to push this past the soft cap\n" * 700)
 
-# The real store's names and rough sizes, so the sidebar tree is exercised
-# against the actual parent/sub shape (infra-pc-tuning under infra-pc, etc).
+# Sample names and rough sizes, so the sidebar tree is exercised
+# against a realistic parent/sub shape (infra-pc-tuning under infra-pc, etc).
 for _name, _kb in [
     ("personal", 2.0), ("university", 2.1), ("career", 9.6),
     ("projects", 5.1), ("projects-trading", 19.1), ("projects-trading-audit", 10.6),
     ("projects-hardware", 6.6),
-    ("infra", 14.4), ("infra-unifi", 9.0), ("infra-girlfriend-net", 9.1),
+    ("infra", 14.4), ("infra-unifi", 9.0), ("infra-remote-net", 9.1),
     ("infra-pc", 6.9), ("infra-pc-tuning", 10.5), ("infra-pc-gpu", 9.0),
     ("ai-tooling", 5.1), ("ai-tooling-mcp", 13.6), ("ai-tooling-proxy", 17.0),
     ("ai-tooling-agents", 7.3),
-    ("finance", 12.4), ("finance-nl-rules", 16.8), ("finance-lease", 1.9),
+    ("finance", 12.4), ("finance-rules", 16.8), ("finance-notes", 1.9),
 ]:
     if _name in STORE:
         continue

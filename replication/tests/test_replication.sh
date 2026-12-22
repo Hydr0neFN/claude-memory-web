@@ -17,7 +17,7 @@ T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 PASS=0; FAIL=0
 check() { if [ "$2" = "$3" ]; then echo "PASS: $1"; PASS=$((PASS+1)); else echo "FAIL: $1 (expected '$2', got '$3')"; FAIL=$((FAIL+1)); fi; }
-INSTS="yu-i dad"
+INSTS="yu-i second"
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 export GIT_CONFIG_NOSYSTEM=1 HOME=$T
 
@@ -59,7 +59,7 @@ cat > "$T/bin/fpublic" <<'EOF'
 to=$(cat "$T/dns.$2")
 [ -e "$T/net_down_$to" ] && exit 1
 [ -e "$T/$to/tunnel_up" ] || exit 1
-i=yu-i; [ "$2" = dad-memory.test ] && i=dad
+i=yu-i; [ "$2" = second-memory.test ] && i=second
 { [ -e "$T/$to/units/claude-memory@$i" ] && [ ! -e "$T/$to/app_crashed" ]; } || exit 1
 echo "$to"
 EOF
@@ -96,7 +96,7 @@ for n in tw nl; do
         echo "NODE=$n PEER=$p HOME_NODE=tw INSTANCES=\"$INSTS\""
         echo "ROLE_FILE=$T/$n/ROLE STATE_DIR=$T/$n/repl"
         echo "HEARTBEAT_STALE_SECS=300 DRAIN_SECS=0 VERIFY_SECS=0 SETTLE_SECS=0"
-        echo "REMOTES=\"$remotes\" UPDATE_REMOTE=vault PUBLIC_HOSTS=\"memory.test dad-memory.test\""
+        echo "REMOTES=\"$remotes\" UPDATE_REMOTE=vault PUBLIC_HOSTS=\"memory.test second-memory.test\""
         echo "SYSTEMCTL=\"$T/bin/fsystemctl $n\" NOTIFY=$T/bin/fnotify"
         echo "PEER_CTL=\"$T/bin/fctl $n $p\" PROBE_PUBLIC=\"$T/bin/fpublic $n\" PROBE_APP=\"$T/bin/fapp $n\""
         echo "CF=\"$T/bin/fcf $n\" STATE_PUSH=\"$HERE/memstate-xfer push\" STATE_PULL=\"$HERE/memstate-xfer pull\""
@@ -124,7 +124,7 @@ for i in $INSTS; do
     # post-receive would poke memvault-update; the tests call it directly.
 done
 echo primary > "$T/tw/ROLE"; echo standby > "$T/nl/ROLE"
-for h in memory.test dad-memory.test; do echo tw > "$T/dns.$h"; done
+for h in memory.test second-memory.test; do echo tw > "$T/dns.$h"; done
 touch "$T/tw/tunnel_up" "$T/nl/tunnel_up"
 for i in $INSTS; do "$T/bin/fsystemctl" tw start "claude-memory@$i"; done
 : > "$T/trace"; : > "$T/notify.log"
@@ -135,7 +135,7 @@ minute() { advance 60; on tw memheartbeat; on nl memheartbeat-check; }
 role_of() { cat "$T/$1/ROLE"; }
 head_of() { git -C "$T/$1/data/$2" rev-parse HEAD; }
 running() { [ -e "$T/$1/units/claude-memory@$2" ] && echo yes || echo no; }
-dns() { echo "$(cat "$T/dns.memory.test"),$(cat "$T/dns.dad-memory.test")"; }
+dns() { echo "$(cat "$T/dns.memory.test"),$(cat "$T/dns.second-memory.test")"; }
 write() {  # write <node> <inst> <msg>: what the app does, if it may
     [ "$(running "$1" "$2")" = yes ] || return 1
     [ -e "$T/$1/flags/$2/READONLY" ] && return 2
@@ -156,7 +156,7 @@ check "NL vault has it" "$(head_of tw yu-i)" "$(git -C "$T/nlbare/yu-i.git" rev-
 check "GitHub has it" "$(head_of tw yu-i)" "$(git -C "$T/gh/yu-i.git" rev-parse main)"
 on nl memvault-update yu-i
 check "NL standby tree fast-forwarded" "$(head_of tw yu-i)" "$(head_of nl yu-i)"
-on tw memsync-push dad; check "dad push exit 0" 0 $?
+on tw memsync-push second; check "second push exit 0" 0 $?
 on nl memsync-push yu-i; check "standby never pushes (exit 0, no-op)" 0 $?
 
 echo "=== 2. gate ==="
@@ -164,31 +164,31 @@ on tw memgate yu-i; check "gate passes on primary" 0 $?
 on nl memgate yu-i; check "gate refuses on standby" 1 $?
 
 echo "=== 3. push rejected non-fast-forward -> READONLY ==="
-gh_before=$(git -C "$T/gh/dad.git" rev-parse main)
-git clone -q "$T/gh/dad.git" "$T/rogue" && git -C "$T/rogue" commit -q --allow-empty -m rogue && git -C "$T/rogue" push -q origin main
-write tw dad "w-after-rogue"
-on tw memsync-push dad; check "push exits 3 on rejection" 3 $?
-check "READONLY set on TW dad" yes "$(has "$T/tw/flags/dad/READONLY")"
-grep -q "gh rejected" "$T/tw/flags/dad/READONLY"; check "reason names the remote" 0 $?
-write tw dad "w2"; check "app write refused while READONLY (replflag 503)" 2 $?
+gh_before=$(git -C "$T/gh/second.git" rev-parse main)
+git clone -q "$T/gh/second.git" "$T/rogue" && git -C "$T/rogue" commit -q --allow-empty -m rogue && git -C "$T/rogue" push -q origin main
+write tw second "w-after-rogue"
+on tw memsync-push second; check "push exits 3 on rejection" 3 $?
+check "READONLY set on TW second" yes "$(has "$T/tw/flags/second/READONLY")"
+grep -q "gh rejected" "$T/tw/flags/second/READONLY"; check "reason names the remote" 0 $?
+write tw second "w2"; check "app write refused while READONLY (replflag 503)" 2 $?
 grep -q "REJECTED" "$T/notify.log"; check "notified" 0 $?
-git -C "$T/gh/dad.git" update-ref refs/heads/main "$gh_before"
-rm -f "$T/tw/flags/dad/READONLY"; rm -rf "$T/rogue"
-on tw memsync-push dad; check "push ok after repair" 0 $?
+git -C "$T/gh/second.git" update-ref refs/heads/main "$gh_before"
+rm -f "$T/tw/flags/second/READONLY"; rm -rf "$T/rogue"
+on tw memsync-push second; check "push ok after repair" 0 $?
 
 echo "=== 3b. push refused by the remote (5xx) while not diverged -> retry, stay writable ==="
-printf '#!/bin/sh\necho "Internal Server Error" >&2\nexit 1\n' > "$T/gh/dad.git/hooks/pre-receive"
-chmod +x "$T/gh/dad.git/hooks/pre-receive"
+printf '#!/bin/sh\necho "Internal Server Error" >&2\nexit 1\n' > "$T/gh/second.git/hooks/pre-receive"
+chmod +x "$T/gh/second.git/hooks/pre-receive"
 : > "$T/notify.log"
-write tw dad "w-during-5xx"
-on tw memsync-push dad; check "push exits 1 (retry) on a non-fork refusal" 1 $?
-check "no READONLY on a non-fork refusal" no "$(has "$T/tw/flags/dad/READONLY")"
-write tw dad "w-still-writable"; check "app write still accepted" 0 $?
-on tw memsync-push dad; check "second refusal also retries" 1 $?
+write tw second "w-during-5xx"
+on tw memsync-push second; check "push exits 1 (retry) on a non-fork refusal" 1 $?
+check "no READONLY on a non-fork refusal" no "$(has "$T/tw/flags/second/READONLY")"
+write tw second "w-still-writable"; check "app write still accepted" 0 $?
+on tw memsync-push second; check "second refusal also retries" 1 $?
 check "notified once, not per retry" 1 "$(grep -c "not diverged" "$T/notify.log")"
-rm -f "$T/gh/dad.git/hooks/pre-receive"
-on tw memsync-push dad; check "push ok once the remote recovers" 0 $?
-check "GitHub caught up" "$(head_of tw dad)" "$(git -C "$T/gh/dad.git" rev-parse main)"
+rm -f "$T/gh/second.git/hooks/pre-receive"
+on tw memsync-push second; check "push ok once the remote recovers" 0 $?
+check "GitHub caught up" "$(head_of tw second)" "$(git -C "$T/gh/second.git" rev-parse main)"
 
 echo "=== 4. heartbeat: silence is flagged and notified once, never acted on ==="
 on nl memheartbeat-check
@@ -217,7 +217,7 @@ check "TW fenced" fenced "$(role_of tw)"
 check "NL primary" primary "$(role_of nl)"
 check "both hostnames at NL" nl,nl "$(dns)"
 check "TW units stopped" no "$(running tw yu-i)"
-check "NL units running" yes "$(running nl dad)"
+check "NL units running" yes "$(running nl second)"
 check "no two writers" 0 "$(violations)"
 grep -q "running on the nl standby" "$T/nl/flags/yu-i/ALERT"; check "NL raises the standby ALERT" 0 $?
 grep -q "disable memvault-update@yu-i.path" "$T/trace"; check "standby updater disabled" 0 $?
@@ -243,7 +243,7 @@ check "NL standby" standby "$(role_of nl)"
 check "TW has NL's write" "$nl_head" "$(head_of tw yu-i)"
 check "grant minted on NL copied back" '{"grants":["nl-minted-during-failover"]}' "$(cat "$T/tw/state/yu-i/mcpoauth.json")"
 check "passkey registered on NL copied back" '{"passkeys":["tw-before-failover","nl-registered-during-failover"]}' "$(cat "$T/tw/state/yu-i/passkeys.json")"
-check "an instance with no passkeys.json gets none" no "$(has "$T/tw/state/dad/passkeys.json")"
+check "an instance with no passkeys.json gets none" no "$(has "$T/tw/state/second/passkeys.json")"
 check "both hostnames at TW" tw,tw "$(dns)"
 check "no two writers" 0 "$(violations)"
 check "NL units stopped" no "$(running nl yu-i)"
@@ -251,9 +251,9 @@ check "NL ALERT cleared" no "$(has "$T/nl/flags/yu-i/ALERT")"
 check "DNS moved before TW started" yes "$(before "-> tw" "tw start")"
 grep -q "enable memvault-update@yu-i.path" "$T/trace"; check "NL updater re-enabled" 0 $?
 on tw mem-handback-tw; check "re-run is a no-op" 0 $?
-echo '{"grants":["stale"]}' > "$T/nl/state/dad/mcpoauth.json"; before_dad=$(cat "$T/tw/state/dad/mcpoauth.json")
-on nl memstate-sync; check "standby does not push its state" "$before_dad" "$(cat "$T/tw/state/dad/mcpoauth.json")"
-on tw memstate-sync; check "primary pushes its state" "$before_dad" "$(cat "$T/nl/state/dad/mcpoauth.json")"
+echo '{"grants":["stale"]}' > "$T/nl/state/second/mcpoauth.json"; before_second=$(cat "$T/tw/state/second/mcpoauth.json")
+on nl memstate-sync; check "standby does not push its state" "$before_second" "$(cat "$T/tw/state/second/mcpoauth.json")"
+on tw memstate-sync; check "primary pushes its state" "$before_second" "$(cat "$T/nl/state/second/mcpoauth.json")"
 # The same two moves for passkeys.json: a passkey deleted on the primary must
 # not come back from the standby's copy, and must go away on the standby.
 echo '{"passkeys":["tw-kept"]}' > "$T/tw/state/yu-i/passkeys.json"
@@ -261,42 +261,42 @@ on nl memstate-sync; check "standby does not push its passkeys" '{"passkeys":["t
 on tw memstate-sync; check "primary pushes its passkeys" '{"passkeys":["tw-kept"]}' "$(cat "$T/nl/state/yu-i/passkeys.json")"
 
 echo "=== 7b. state transfer hardening ==="
-check "state sync carries .env too" "$(cat "$T/tw/state/dad/.env")" "$(cat "$T/nl/state/dad/.env")"
-echo junk > "$T/tw/state/dad/node.env"; on tw memstate-sync
-check "node.env is never copied" no "$(has "$T/nl/state/dad/node.env")"
+check "state sync carries .env too" "$(cat "$T/tw/state/second/.env")" "$(cat "$T/nl/state/second/.env")"
+echo junk > "$T/tw/state/second/node.env"; on tw memstate-sync
+check "node.env is never copied" no "$(has "$T/nl/state/second/node.env")"
 py=python3; command -v python3 >/dev/null || py=python
 $py -c 'import sys,tarfile; t=tarfile.open(sys.argv[1],"w"); i=tarfile.TarInfo("auth.json"); i.type=tarfile.SYMTYPE; i.linkname="/etc/passwd"; t.addfile(i); t.close()' "$(cygpath -w "$T/evil.tar" 2>/dev/null || echo "$T/evil.tar")"
-SSH_ORIGINAL_COMMAND="state-recv dad" REPL_CONF=$T/nl/conf bash "$HERE/memctl" < "$T/evil.tar" 2>/dev/null
+SSH_ORIGINAL_COMMAND="state-recv second" REPL_CONF=$T/nl/conf bash "$HERE/memctl" < "$T/evil.tar" 2>/dev/null
 check "symlink in a state tar refused" 1 $?
-check "no auth.json planted" no "$(has "$T/nl/state/dad/auth.json")"
+check "no auth.json planted" no "$(has "$T/nl/state/second/auth.json")"
 SSH_ORIGINAL_COMMAND="state-recv ../../etc" REPL_CONF=$T/nl/conf bash "$HERE/memctl" < /dev/null 2>/dev/null
 check "unknown instance refused" 64 $?
-on nl memstate-xfer push dad; check "a standby cannot push state into the primary" 1 $?
+on nl memstate-xfer push second; check "a standby cannot push state into the primary" 1 $?
 # .env becomes the peer unit's EnvironmentFile: only the app's own keys pass.
-good_env=$(cat "$T/nl/state/dad/.env")
+good_env=$(cat "$T/nl/state/second/.env")
 mkdir -p "$T/evilenv"
 for bad in 'LD_PRELOAD=/tmp/x.so' 'BASH_ENV=/tmp/x' 'MEMORY_FLAG_DIR=/tmp' 'CLAUDE_MEMORY_TOKEN="a b"' 'CLAUDE_MEMORY_TOKEN="a' 'CLAUDE_MEMORY_TOKEN=a\' 'MEMORY_RP_ORIGIN=https://x.test/$(id)' 'MEMORY_PASSKEY_FILE=/tmp/pk.json'; do
     printf 'CLAUDE_MEMORY_TOKEN=ok\n%s\n' "$bad" > "$T/evilenv/.env"
     tar -C "$T/evilenv" -cf "$T/evilenv.tar" .env
-    SSH_ORIGINAL_COMMAND="state-recv dad" REPL_CONF=$T/nl/conf bash "$HERE/memctl" < "$T/evilenv.tar" 2>/dev/null
+    SSH_ORIGINAL_COMMAND="state-recv second" REPL_CONF=$T/nl/conf bash "$HERE/memctl" < "$T/evilenv.tar" 2>/dev/null
     check ".env line refused: $bad" 1 $?
 done
-check "refused .env left the old one in place" "$good_env" "$(cat "$T/nl/state/dad/.env")"
+check "refused .env left the old one in place" "$good_env" "$(cat "$T/nl/state/second/.env")"
 printf '# comment\n\nCLAUDE_MEMORY_TOKEN=abc-_.~\r\nMEMORY_PUBLIC_URL="https://x.test"\n' > "$T/evilenv/.env"
 tar -C "$T/evilenv" -cf "$T/evilenv.tar" .env
-SSH_ORIGINAL_COMMAND="state-recv dad" REPL_CONF=$T/nl/conf bash "$HERE/memctl" < "$T/evilenv.tar" 2>/dev/null
+SSH_ORIGINAL_COMMAND="state-recv second" REPL_CONF=$T/nl/conf bash "$HERE/memctl" < "$T/evilenv.tar" 2>/dev/null
 check "allowlisted .env (comments, CRLF, quoted value) accepted" 0 $?
-check "installed .env is the one sent" "$(cat "$T/evilenv/.env")" "$(cat "$T/nl/state/dad/.env")"
+check "installed .env is the one sent" "$(cat "$T/evilenv/.env")" "$(cat "$T/nl/state/second/.env")"
 printf 'CLAUDE_MEMORY_TOKEN=ok\nMEMORY_RP_ID=memory.x.test\nMEMORY_RP_ORIGIN=https://memory.x.test\n' > "$T/evilenv/.env"
 tar -C "$T/evilenv" -cf "$T/evilenv.tar" .env
-SSH_ORIGINAL_COMMAND="state-recv dad" REPL_CONF=$T/nl/conf bash "$HERE/memctl" < "$T/evilenv.tar" 2>/dev/null
+SSH_ORIGINAL_COMMAND="state-recv second" REPL_CONF=$T/nl/conf bash "$HERE/memctl" < "$T/evilenv.tar" 2>/dev/null
 check ".env with the passkey RP id and an https origin accepted" 0 $?
-check "... and installed as sent" "$(cat "$T/evilenv/.env")" "$(cat "$T/nl/state/dad/.env")"
+check "... and installed as sent" "$(cat "$T/evilenv/.env")" "$(cat "$T/nl/state/second/.env")"
 printf 'CLAUDE_MEMORY_TOKEN=ok\nMEMORY_RP_ORIGIN="http://localhost:8787"\n' > "$T/evilenv/.env"
 tar -C "$T/evilenv" -cf "$T/evilenv.tar" .env
-SSH_ORIGINAL_COMMAND="state-recv dad" REPL_CONF=$T/nl/conf bash "$HERE/memctl" < "$T/evilenv.tar" 2>/dev/null
+SSH_ORIGINAL_COMMAND="state-recv second" REPL_CONF=$T/nl/conf bash "$HERE/memctl" < "$T/evilenv.tar" 2>/dev/null
 check ".env with a quoted origin carrying a port accepted" 0 $?
-printf '%s\n' "$good_env" > "$T/nl/state/dad/.env"
+printf '%s\n' "$good_env" > "$T/nl/state/second/.env"
 
 echo "=== 8. TW only unreachable over Tailscale, still serving: promotion refused ==="
 touch "$T/ts_down"
@@ -317,22 +317,22 @@ check "TW fenced itself on the first heartbeat" fenced "$(role_of tw)"
 check "TW units stopped" no "$(running tw yu-i)"
 
 echo "=== 10. diverged: TW-local write while cut off -> handback aborts, no merge ==="
-git -C "$T/tw/data/dad" commit -q --allow-empty -m "tw-local-writer-while-cut-off"
-write nl dad "nl-w2"; on nl memsync-push dad
-nl_dad=$(head_of nl dad); tw_dad=$(head_of tw dad)
+git -C "$T/tw/data/second" commit -q --allow-empty -m "tw-local-writer-while-cut-off"
+write nl second "nl-w2"; on nl memsync-push second
+nl_second=$(head_of nl second); tw_second=$(head_of tw second)
 : > "$T/trace"
 on tw mem-handback-tw; check "handback exits 1" 1 $?
 check "TW stays fenced" fenced "$(role_of tw)"
 check "NL stays primary" primary "$(role_of nl)"
-check "NL writable again" no "$(has "$T/nl/flags/dad/READONLY")"
-grep -q DIVERGED "$T/tw/flags/dad/ALERT"; check "TW raises DIVERGED" 0 $?
-check "TW history untouched" "$tw_dad" "$(head_of tw dad)"
-check "NL history untouched" "$nl_dad" "$(head_of nl dad)"
+check "NL writable again" no "$(has "$T/nl/flags/second/READONLY")"
+grep -q DIVERGED "$T/tw/flags/second/ALERT"; check "TW raises DIVERGED" 0 $?
+check "TW history untouched" "$tw_second" "$(head_of tw second)"
+check "NL history untouched" "$nl_second" "$(head_of nl second)"
 check "DNS still at NL" nl,nl "$(dns)"
 check "no two writers" 0 "$(violations)"
-git -C "$T/tw/data/dad" reset -q --hard HEAD~1; rm -f "$T/tw/flags/"*/ALERT
+git -C "$T/tw/data/second" reset -q --hard HEAD~1; rm -f "$T/tw/flags/"*/ALERT
 on tw mem-handback-tw; check "after manual resolve: handback completes" 0 $?
-check "TW has NL's dad write" "$nl_dad" "$(head_of tw dad)"
+check "TW has NL's second write" "$nl_second" "$(head_of tw second)"
 check "roles" primary,standby "$(role_of tw),$(role_of nl)"
 
 echo "=== 11. resumable handback ==="
@@ -351,7 +351,7 @@ check "roles after resume" primary,standby "$(role_of tw),$(role_of nl)"
 check "no two writers" 0 "$(violations)"
 
 echo "=== 12. partial DNS PATCH: both hostnames move or neither ==="
-touch "$T/cf_fail_dad-memory.test"; : > "$T/trace"
+touch "$T/cf_fail_second-memory.test"; : > "$T/trace"
 on nl mem-promote-nl "dns drill"; check "promote aborts" 1 $?
 check "both hostnames still at TW" tw,tw "$(dns)"
 check "TW un-fenced and serving" "primary yes" "$(role_of tw) $(running tw yu-i)"
@@ -359,18 +359,18 @@ check "NL standby" standby "$(role_of nl)"
 grep -q "enable memvault-update" "$T/trace"; check "updater re-enabled on abort" 0 $?
 check "no two writers" 0 "$(violations)"
 # An earlier interrupted run left memory.test at NL: the loop skips it as
-# already moved, dad fails, and the rollback must still bring memory.test back.
+# already moved, second fails, and the rollback must still bring memory.test back.
 echo nl > "$T/dns.memory.test"
 on nl mem-promote-nl "split drill"; check "promote from a split state aborts" 1 $?
 check "rollback un-splits a host this run did not move" tw,tw "$(dns)"
 check "no two writers after split rollback" 0 "$(violations)"
-rm -f "$T/cf_fail_dad-memory.test"
+rm -f "$T/cf_fail_second-memory.test"
 
 echo "=== 13. input hardening ==="
 mkdir -p "$T/stub"; printf '#!/bin/bash\necho "RAN $0 $*"\n' > "$T/stub/git-receive-pack"; cp "$T/stub/git-receive-pack" "$T/stub/git-upload-pack"; chmod +x "$T/stub/"*
-vs() { SSH_ORIGINAL_COMMAND="$1" PATH="$T/stub:$PATH" VAULT_ROOT=/srv/memvault bash "$HERE/memvault-shell" yu-i dad 2>/dev/null; }
+vs() { SSH_ORIGINAL_COMMAND="$1" PATH="$T/stub:$PATH" VAULT_ROOT=/srv/memvault bash "$HERE/memvault-shell" yu-i second 2>/dev/null; }
 check "receive-pack on an allowed repo" "RAN $T/stub/git-receive-pack /srv/memvault/yu-i.git" "$(vs "git-receive-pack 'yu-i.git'")"
-check "upload-pack with a leading slash" "RAN $T/stub/git-upload-pack /srv/memvault/dad.git" "$(vs "git-upload-pack '/dad.git'")"
+check "upload-pack with a leading slash" "RAN $T/stub/git-upload-pack /srv/memvault/second.git" "$(vs "git-upload-pack '/second.git'")"
 vs "git-receive-pack 'other.git'"; check "unlisted repo refused" 64 $?
 vs "git-receive-pack '../etc/passwd'"; check "traversal refused" 64 $?
 vs "bash -i"; check "shell refused" 64 $?
@@ -380,56 +380,56 @@ hostile='heartbeat role=primary x=$(id) y=`id` * public=tw;rm'
 SSH_ORIGINAL_COMMAND=$hostile REPL_CONF=$T/nl/conf bash "$HERE/memctl" >/dev/null 2>&1
 check "heartbeat keeps only clean key=value tokens" "role=primary" "$(cut -d' ' -f2- "$T/nl/repl/peer_heartbeat")"
 
-echo "=== 14. protocol sync: owner protocol (marked sections) -> dad protocol, one way ==="
+echo "=== 14. protocol sync: owner protocol (marked sections) -> second protocol, one way ==="
 P=$T/proto; mkdir -p "$P"; echo primary > "$P/ROLE"
-{ cat "$T/tw/conf"; echo "ROLE_FILE=$P/ROLE PROTO_SOURCE=yu-i PROTO_TARGETS=dad PROTO_HEADER_DIR=$P"; } > "$P/conf"
+{ cat "$T/tw/conf"; echo "ROLE_FILE=$P/ROLE PROTO_SOURCE=yu-i PROTO_TARGETS=second PROTO_HEADER_DIR=$P"; } > "$P/conf"
 ps() { REPL_CONF=$P/conf bash "$HERE/memprotocol-sync" 2>>"$P/log"; }
-O=$T/tw/data/yu-i; D=$T/tw/data/dad
+O=$T/tw/data/yu-i; D=$T/tw/data/second
 dadproto() { git -C "$D" show HEAD:protocol.md 2>/dev/null; }
 subject() { git -C "$D" log -1 --format=%s; }
-HDR=$(printf '# Claude Memory — Protocol\n\n## Vault\nThis is **dad**.')
-printf '%s\n\n' "$HDR" > "$P/dad.header.md"
-d0=$(head_of tw dad)
+HDR=$(printf '# Claude Memory — Protocol\n\n## Vault\nThis is **second**.')
+printf '%s\n\n' "$HDR" > "$P/second.header.md"
+d0=$(head_of tw second)
 ps; check "no source, no fallback: exit 0" 0 $?
-check "  ... and nothing committed" "$d0" "$(head_of tw dad)"
-printf '## Writing\nold rules\n' > "$P/dad.fallback.md"
+check "  ... and nothing committed" "$d0" "$(head_of tw second)"
+printf '## Writing\nold rules\n' > "$P/second.fallback.md"
 ps; check "fallback render: exit 0" 0 $?
-check "  dad protocol = header + fallback" "$(printf '%s\n\n## Writing\nold rules' "$HDR")" "$(dadproto)"
-check "  commit names the fallback" "SYNC protocol from dad.fallback.md (no shared section in protocol yet)" "$(subject)"
-d1=$(head_of tw dad)
-ps; check "re-run is a no-op" "$d1" "$(head_of tw dad)"
+check "  second protocol = header + fallback" "$(printf '%s\n\n## Writing\nold rules' "$HDR")" "$(dadproto)"
+check "  commit names the fallback" "SYNC protocol from second.fallback.md (no shared section in protocol yet)" "$(subject)"
+d1=$(head_of tw second)
+ps; check "re-run is a no-op" "$d1" "$(head_of tw second)"
 printf '# Owner protocol\n\n## Endpoint\nowner URL\n\n' > "$O/protocol.md"
 git -C "$O" add protocol.md; git -C "$O" commit -q -m "PUT protocol, nothing marked"
-ps; check "owner protocol with no marked section: fallback kept" "$d1" "$(head_of tw dad)"
+ps; check "owner protocol with no marked section: fallback kept" "$d1" "$(head_of tw second)"
 printf '%s\r\n' '# Owner protocol' '' '## Endpoint' 'owner URL' '' '## Writing' '<!-- verified: 2026-09-25 -->' \
     '  <!-- shared -->' 'ask first — 先問' '' '## Routing' 'finance -> finance-*' '' '## Reading' '<!-- shared -->' 'search first' \
     '<!-- sharedx -->' > "$O/protocol.md"
 git -C "$O" add protocol.md; git -C "$O" commit -q -m "PUT protocol, two marked"
 o1=$(head_of tw yu-i)
 echo "## Uncommitted" >> "$O/protocol.md"   # a working-tree change is not a commit
-echo "dad's own note" > "$D/people.md"      # an unrelated dirty file in dad's tree
+echo "second's own note" > "$D/people.md"      # an unrelated dirty file in second's tree
 ps; check "source render: exit 0" 0 $?
 check "  only marked sections, markers and CR gone, UTF-8 kept" \
     "$(printf '%s\n\n## Writing\n<!-- verified: 2026-09-25 -->\nask first — 先問\n\n## Reading\nsearch first\n<!-- sharedx -->' "$HDR")" "$(dadproto)"
-dadproto | grep -q "owner URL\|finance"; check "  unmarked owner sections never reach dad" 1 $?
+dadproto | grep -q "owner URL\|finance"; check "  unmarked owner sections never reach second" 1 $?
 check "  commit names the source commit" "SYNC protocol from yu-i protocol@${o1:0:12}" "$(subject)"
 check "  only protocol.md committed" "protocol.md" "$(git -C "$D" show --name-only --format= HEAD)"
-check "  dad's unrelated change left alone" "?? people.md" "$(git -C "$D" status --porcelain)"
+check "  second's unrelated change left alone" "?? people.md" "$(git -C "$D" status --porcelain)"
 check "  working file matches the commit" "" "$(git -C "$D" diff HEAD -- protocol.md)"
 check "  owner vault untouched" "$o1" "$(head_of tw yu-i)"
 git -C "$O" checkout -q -- protocol.md; rm -f "$D/people.md"
 printf '# changed by hand\n' > "$D/protocol.md"      # drift on disk is repaired
 ps; check "hand-edited file restored" "" "$(git -C "$D" status --porcelain)"
-d2=$(head_of tw dad)
+d2=$(head_of tw second)
 echo standby > "$P/ROLE"
 printf '# O\n\n## Writing\n<!-- shared -->\nv2\n' > "$O/protocol.md"; git -C "$O" commit -qam "PUT v2"
 ps; check "standby: exit 0" 0 $?
-check "  standby never writes" "$d2" "$(head_of tw dad)"
-echo primary > "$P/ROLE"; mv "$P/dad.header.md" "$P/h.bak"
+check "  standby never writes" "$d2" "$(head_of tw second)"
+echo primary > "$P/ROLE"; mv "$P/second.header.md" "$P/h.bak"
 ps; check "missing header: exit 1" 1 $?
-check "  ... nothing committed" "$d2" "$(head_of tw dad)"
-grep -q "dad.header.md missing" "$T/notify.log"; check "  ... and notified" 0 $?
-mv "$P/h.bak" "$P/dad.header.md"
+check "  ... nothing committed" "$d2" "$(head_of tw second)"
+grep -q "second.header.md missing" "$T/notify.log"; check "  ... and notified" 0 $?
+mv "$P/h.bak" "$P/second.header.md"
 ps; check "v2 lands once the header is back" "v2" "$(dadproto | tail -1)"
 # The hook: only the owner vault, only a commit touching protocol.md, pokes the sync.
 H=$T/hook; git init -q "$H"; mkdir -p "$T/hookrepl"
@@ -439,7 +439,7 @@ hc() { echo "$RANDOM" > "$H/$1"; git -C "$H" add "$1"; git -C "$H" commit -q -m 
 mkhook yu-i protocol.md; hc people.md
 check "hook: unrelated commit pokes push only" "yes no" "$(has "$T/hookrepl/push.yu-i") $(has "$T/hookrepl/protocol-sync")"
 hc protocol.md; check "hook: owner protocol commit pokes the sync" yes "$(has "$T/hookrepl/protocol-sync")"
-rm -f "$T/hookrepl/protocol-sync"; mkhook dad ""; hc protocol.md
+rm -f "$T/hookrepl/protocol-sync"; mkhook second ""; hc protocol.md
 check "hook: a relative's protocol commit never does" no "$(has "$T/hookrepl/protocol-sync")"
 
 echo "----"

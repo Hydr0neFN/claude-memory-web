@@ -54,8 +54,8 @@ os.environ.update({
     "MEMORY_KEYS_FILE": str(TMP / "apikeys.json"),
     "MEMORY_OAUTH_FILE": str(TMP / "mcpoauth.json"),
     "MEMORY_FLAG_DIR": str(TMP),
-    "MEMORY_INSTANCE_NAME": "dad",
-    "MEMORY_PUBLIC_URL": "https://dad.test",
+    "MEMORY_INSTANCE_NAME": "second",
+    "MEMORY_PUBLIC_URL": "https://second.test",
     "MEMORY_READONLY_CATEGORIES": "protocol",
 })
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -198,7 +198,7 @@ check("section write changed the section",
 
 # --- MCP over an OAuth grant -------------------------------------------------------------
 REDIRECT = "https://claude.ai/api/mcp/auth_callback"
-RESOURCE = "https://dad.test/mcp"
+RESOURCE = "https://second.test/mcp"
 cid = main.oauth.register({"client_name": "ho-test", "redirect_uris": [REDIRECT]})["client_id"]
 verifier = "v" * 50
 challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()

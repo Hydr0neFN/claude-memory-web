@@ -20,7 +20,7 @@ REPL_CONF=${REPL_CONF:-/etc/claude-memory/replication.conf}
 : "${NODE:?NODE unset in $REPL_CONF}"          # this node: tw | nl
 : "${PEER:?PEER unset in $REPL_CONF}"          # the other node
 : "${HOME_NODE:=tw}"                           # where the lease lives normally
-: "${INSTANCES:?INSTANCES unset}"              # e.g. "yu-i dad"
+: "${INSTANCES:?INSTANCES unset}"              # e.g. "yu-i second"
 : "${ROLE_FILE:=/var/lib/claude-memory/ROLE}"
 : "${STATE_DIR:=/var/lib/claude-memory/repl}"
 : "${HEARTBEAT_STALE_SECS:=300}"               # NL flags TW silent after this
@@ -45,7 +45,7 @@ stamp() { date -u -d "@$(now)" +%FT%TZ 2>/dev/null || date -u +%FT%TZ; }
 log() { echo "[$LOG_TAG $NODE] $*" >&2; }
 notify() { log "NOTIFY: $*"; $NOTIFY "memory replication ($NODE): $*" >/dev/null 2>&1 || true; }
 
-# Per-instance settings are NAME_<inst> with '-' -> '_' (DATA_yu_i, UNIT_dad ...).
+# Per-instance settings are NAME_<inst> with '-' -> '_' (DATA_yu_i, UNIT_second ...).
 iv() { local v="${1}_${2//-/_}"; printf '%s' "${!v:-${3:-}}"; }
 branch() { iv BRANCH "$1" main; }
 # Every git call runs as the instance's service user: a fetch as root would

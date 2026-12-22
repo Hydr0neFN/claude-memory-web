@@ -28,7 +28,7 @@
 LOG_TAG=memprotocol-sync
 
 : "${PROTO_SOURCE:?PROTO_SOURCE unset}"          # the owner instance, e.g. yu-i
-: "${PROTO_TARGETS:=}"                           # e.g. "dad"
+: "${PROTO_TARGETS:=}"                           # e.g. "second"
 : "${PROTO_SOURCE_CAT:=protocol}"
 : "${PROTO_MARK:=shared}"                         # <!-- shared --> opts a section in
 : "${PROTO_TARGET_CAT:=protocol}"

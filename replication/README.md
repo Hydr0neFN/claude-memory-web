@@ -1,6 +1,6 @@
 # Vault replication
 
-Each memory vault (one per instance: `yu-i`, `dad`) lives on the primary node
+Each memory vault (one per instance: `yu-i`, `second`) lives on the primary node
 (TW) and is copied on every commit to a standby node (NL) and to a private
 GitHub repository. **Replication is automatic; failover is not.** Promoting
 the standby and handing back are two operator scripts.
@@ -114,7 +114,7 @@ until it is marked.
   Until a section is marked, `<t>.fallback.md` stands in for the body.
 - It runs on the lease holder only, is a no-op when nothing changed, and
   repairs a hand-edited file. `memprotocol-sync.timer` is the hourly backstop.
-- Configured in `replication.conf`: `PROTO_SOURCE=yu-i PROTO_TARGETS=dad`.
+- Configured in `replication.conf`: `PROTO_SOURCE=yu-i PROTO_TARGETS=second`.
   Header and fallback live on both nodes, outside the vault. The hook gets
   `@PROTO@=protocol.md` in the owner vault only.
 - Nothing ever flows back into the owner vault.
