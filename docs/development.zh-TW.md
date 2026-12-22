@@ -15,15 +15,19 @@
 | `mcpserver.py` | `$APP_DIR/mcpserver.py` | `/mcp`：JSON-RPC 分派與十二個工具 |
 | `mcpoauth.py` | `$APP_DIR/mcpoauth.py` | `/mcp` 的 OAuth 2.1 伺服器：註冊、授權碼、授權記錄 |
 | `web/` | `$APP_DIR/web/` | `index.html`、`app.css`、`app.js`、`md.js`、`diff.js` |
+| `passes.py`、`dstokens.py` | `$APP_DIR/` | 短效的 docs pass；唯讀的 `dst_` token |
+| `searchrank.py`、`grabclient.py` | `$APP_DIR/` | BM25 段落排名；`memory_grab` 的用戶端 |
+| `replflag.py` | `$APP_DIR/` | 節點被標成唯讀時擋下寫入（[複寫](../replication/README.md)） |
 | `test-web.sh` | `$APP_DIR/test-web.sh` | 伺服器測試套件，於主機上執行 |
 | `tests/` | `$APP_DIR/tests/` | 單元測試：`test_webauth.py`（離線）、`test_etag_crlf.py`；`test_passkeys.py`（離線）；`test_mcp_live.py` 針對執行中的應用程式測試完整連接器流程；`test_passkeys_live.py` 以軟體驗證器對 passkey 做同樣的事；`test_isolation_live.py` 驗證兩個執行個體會相互拒絕彼此的憑證 |
 | `devstub.py` | — | 本地 UI 開發用的假後端，僅限開發使用 |
-| `rendertest.js` | — | 針對 `md.js` / `diff.js` 的 28 項檢查，僅限開發使用 |
+| `rendertest.js` | — | 針對 `md.js`、`diff.js`、`nav.js`、`passkey.js` 的檢查，僅限開發使用 |
 | `fixtures/` | — | 供算繪測試使用的合成語料庫 |
 
 ## 開發
 
 ```bash
+# devstub.py needs protocol.md and projects-web.md beside it (gitignored)
 python devstub.py     # serves web/ on :8123 with a fake API, no token needed
 node rendertest.js    # markdown + diff checks
 python tests/test_webauth.py   # sessions, keyver, PKCE state, allowlist; no network
@@ -37,6 +41,6 @@ python tests/test_passkeys.py  # WebAuthn checks, store, challenge cookie; no ne
 
 ## 備註
 
-- 靜態掛載必須保持為 `main.py` 中的**最後一條**陳述式。Starlette 依宣告順序比對路由；若過早加入掛載於 `/` 的路由，將會吞沒 `/memory/*`。
-- `md.js` 刻意只做 Markdown 的子集算繪，不是完整的函式庫：它會先跳脫所有內容以確保筆記不會變成可執行的 HTML、不支援 `_underscore_` 強調語法（語料庫中充斥著 `snake_case` 識別碼），並將 `<!-- verified: DATE -->` 轉成時效性徽章，不直接丟掉。
+- 靜態掛載必須是 `main.py` 裡的**最後一個**陳述式。Starlette 依宣告順序比對路由；`/` 的掛載要是加得太早，`/memory/*` 會被它整個吃掉。
+- `md.js` 刻意只算繪 Markdown 的子集，不是完整的函式庫：它會先跳脫所有內容以確保筆記不會變成可執行的 HTML、不支援 `_underscore_` 強調語法（筆記裡到處都是 `snake_case` 識別碼），並將 `<!-- verified: DATE -->` 轉成時效性徽章，而不是直接丟掉。
 - `test-web.sh` 在執行前會重新啟動服務，使記憶體中的登入速率限制計數器歸零；速率限制測試排在最後，因為它會耗盡該時間視窗的額度。

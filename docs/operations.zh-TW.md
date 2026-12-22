@@ -12,14 +12,14 @@ APP_DIR=/opt/claude-memory          # its install directory
 SVC_USER=claudemem                  # the unprivileged user it runs as
 
 ssh $PI_HOST "mkdir -p /tmp/memweb/web"
-scp main.py webauth.py passkeys.py requirements.txt test-web.sh $PI_HOST:/tmp/memweb/
+PY="main.py webauth.py passkeys.py apikeys.py mcpserver.py mcpoauth.py passes.py \
+    dstokens.py searchrank.py grabclient.py replflag.py manage_auth.py"
+scp $PY requirements.txt test-web.sh $PI_HOST:/tmp/memweb/
 scp web/* $PI_HOST:/tmp/memweb/web/
 ssh $PI_HOST "cd $APP_DIR \
   && cp -a main.py main.py.bak-\$(date +%F) \
   && $APP_DIR/venv/bin/pip install -q -r /tmp/memweb/requirements.txt \
-  && install -o \$SVC_USER -g \$SVC_USER -m 644 /tmp/memweb/main.py . \
-  && install -o \$SVC_USER -g \$SVC_USER -m 644 /tmp/memweb/webauth.py . \
-  && install -o \$SVC_USER -g \$SVC_USER -m 644 /tmp/memweb/passkeys.py . \
+  && install -o \$SVC_USER -g \$SVC_USER -m 644 /tmp/memweb/*.py . \
   && install -o \$SVC_USER -g \$SVC_USER -m 644 /tmp/memweb/web/* web/ \
   && systemctl restart claude-memory && ./test-web.sh"
 ```
@@ -30,7 +30,7 @@ ssh $PI_HOST "cd $APP_DIR \
 
 ## 多個執行個體
 
-同一個程式碼目錄可以服務多個完全獨立的儲存庫：每位使用者各跑一個行程，各自用自己的 port 和主機名稱。執行個體擁有的每樣東西都由環境變數指定；沒設的話，就退回程式碼旁邊的同名檔案，單一安裝一直都是這樣運作。
+同一個程式碼目錄可以服務多個完全獨立的儲存庫：每位使用者各跑一個行程，各自用自己的 port 和主機名稱。執行個體擁有的每樣東西都由環境變數指定；沒設的話，就退回程式碼旁邊的同名檔案，只裝一套的情況向來如此。
 
 | 變數 | 預設值（程式碼旁邊） | 說明 |
 |---|---|---|
@@ -64,4 +64,4 @@ ssh $PI_HOST "cd $APP_DIR \
 | `MEMORY_MCP_UPSTREAM_TIMEOUT` | `140` | 上游逾時秒數，限制在 1..600 之間 |
 | `MEMORY_CONSENT_LABEL` | 記憶庫名稱 | 兩個授權同意頁用來取代記憶庫名稱的文字 |
 
-上游失敗時，會轉成 JSON-RPC 錯誤（`-32000`）搭配 502（逾時是 504，缺金鑰是 503）。上游回 401/403 時，不會以 401 傳給呼叫端，這樣連接器才不會重跑 OAuth 登入；3xx 不會跟隨。有範圍限制的 `dst_` token 會被拒絕（403），未驗證的呼叫也不會轉出任何東西。`GET`/`DELETE /mcp` 仍然回 405。
+上游失敗時，會轉成 JSON-RPC 錯誤（`-32000`）搭配 502（逾時是 504，缺金鑰是 503）。上游回 401/403 時，不會以 401 傳給呼叫端，這樣連接器才不會重跑 OAuth 登入；遇到 3xx 也不會跟著轉址。有範圍限制的 `dst_` token 會被拒絕（403），未驗證的呼叫也不會轉出任何東西。`GET`/`DELETE /mcp` 仍然回 405。

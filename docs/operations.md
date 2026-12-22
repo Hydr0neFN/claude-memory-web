@@ -12,14 +12,14 @@ APP_DIR=/opt/claude-memory          # its install directory
 SVC_USER=claudemem                  # the unprivileged user it runs as
 
 ssh $PI_HOST "mkdir -p /tmp/memweb/web"
-scp main.py webauth.py passkeys.py requirements.txt test-web.sh $PI_HOST:/tmp/memweb/
+PY="main.py webauth.py passkeys.py apikeys.py mcpserver.py mcpoauth.py passes.py \
+    dstokens.py searchrank.py grabclient.py replflag.py manage_auth.py"
+scp $PY requirements.txt test-web.sh $PI_HOST:/tmp/memweb/
 scp web/* $PI_HOST:/tmp/memweb/web/
 ssh $PI_HOST "cd $APP_DIR \
   && cp -a main.py main.py.bak-\$(date +%F) \
   && $APP_DIR/venv/bin/pip install -q -r /tmp/memweb/requirements.txt \
-  && install -o \$SVC_USER -g \$SVC_USER -m 644 /tmp/memweb/main.py . \
-  && install -o \$SVC_USER -g \$SVC_USER -m 644 /tmp/memweb/webauth.py . \
-  && install -o \$SVC_USER -g \$SVC_USER -m 644 /tmp/memweb/passkeys.py . \
+  && install -o \$SVC_USER -g \$SVC_USER -m 644 /tmp/memweb/*.py . \
   && install -o \$SVC_USER -g \$SVC_USER -m 644 /tmp/memweb/web/* web/ \
   && systemctl restart claude-memory && ./test-web.sh"
 ```

@@ -15,15 +15,19 @@
 | `mcpserver.py` | `$APP_DIR/mcpserver.py` | `/mcp`: JSON-RPC dispatch and the twelve tools |
 | `mcpoauth.py` | `$APP_DIR/mcpoauth.py` | OAuth 2.1 server for `/mcp`: registration, codes, grants |
 | `web/` | `$APP_DIR/web/` | `index.html`, `app.css`, `app.js`, `md.js`, `diff.js` |
+| `passes.py`, `dstokens.py` | `$APP_DIR/` | short-lived docs passes; read-only `dst_` tokens |
+| `searchrank.py`, `grabclient.py` | `$APP_DIR/` | BM25 section ranking; the `memory_grab` client |
+| `replflag.py` | `$APP_DIR/` | refuses writes on a node flagged read-only ([replication](../replication/README.md)) |
 | `test-web.sh` | `$APP_DIR/test-web.sh` | server test suite, run on the box |
 | `tests/` | `$APP_DIR/tests/` | unit tests: `test_webauth.py` (offline), `test_etag_crlf.py`; `test_passkeys.py` (offline); `test_mcp_live.py` runs the whole connector flow against a live app; `test_passkeys_live.py` does the same for passkeys with a software authenticator; `test_isolation_live.py` proves two instances refuse each other's credentials |
 | `devstub.py` | — | fake backend for local UI work, dev only |
-| `rendertest.js` | — | 28 checks over `md.js` / `diff.js`, dev only |
+| `rendertest.js` | — | checks over `md.js`, `diff.js`, `nav.js` and `passkey.js`, dev only |
 | `fixtures/` | — | synthetic corpus the render tests run against |
 
 ## Develop
 
 ```bash
+# devstub.py needs protocol.md and projects-web.md beside it (gitignored)
 python devstub.py     # serves web/ on :8123 with a fake API, no token needed
 node rendertest.js    # markdown + diff checks
 python tests/test_webauth.py   # sessions, keyver, PKCE state, allowlist; no network
