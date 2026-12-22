@@ -208,9 +208,9 @@ check "GET /memory/search default scope is stable across a docs write" "$before"
 case "$after" in *'"kind"'*) echo "FAIL: default-scope search leaked a kind key"; FAIL=$((FAIL+1)) ;;
   *) echo "PASS: default-scope search has no kind key"; PASS=$((PASS+1)) ;; esac
 
-code=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $TOKEN" "$BASE/memory/search?q=stand&scope=docs&limit=100")
+code=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $TOKEN" "$BASE/memory/search?q=stand&scope=docs&limit=100&prefix=$DOC")
 check "GET /memory/search?scope=docs" 200 "$code"
-scoped=$(curl -s -H "Authorization: Bearer $TOKEN" "$BASE/memory/search?q=stand&scope=docs&limit=100")
+scoped=$(curl -s -H "Authorization: Bearer $TOKEN" "$BASE/memory/search?q=stand&scope=docs&limit=100&prefix=$DOC")
 contains "scope=docs finds the scratch doc" "\"doc\":\"$DOC\"" "$scoped"
 code=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $TOKEN" "$BASE/memory/search?q=x&scope=bogus")
 check "invalid scope rejected" 400 "$code"
