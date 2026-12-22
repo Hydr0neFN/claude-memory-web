@@ -12,13 +12,14 @@ TITLE_RE = re.compile(r"^#(?!#)\s+(.*?)\s*$")
 VERIFIED_RE = re.compile(r"<!--\s*verified:\s*(\d{4}-\d{2}-\d{2}|never)\s*-->")
 FENCE_RE = re.compile(r"^\s*```")
 DOC_REF_RE = re.compile(r"\[\[doc:([a-z][a-z0-9-]*)\]\]")
-# Deliberately the same shape as the UI's [[category]] rule in md.js: on
-# "[[doc:slug]]" the capture group ([a-z][a-z0-9-]*) reads "doc" and then
-# stops at ':', which isn't in the class, so the immediately-following "]]"
+CODE_SPAN_RE = re.compile(r"`[^`]*`")
+# Deliberately the same shape as the UI's [[category]] rule in md.js: a name may
+# start with a digit but holds a letter, so [[1]] is not a link. On
+# "[[doc:slug]]" the capture group reads "doc" and then stops at ':', which isn't in the class, so the immediately-following "]]"
 # check fails and DOC_REF_RE owns that syntax instead. The *_refs_of functions
 # are not fence-aware: they build additive index metadata, not a place where a
 # stray "[[name]]" inside a code example matters. vaultlint.py is stricter.
-CATEGORY_REF_RE = re.compile(r"\[\[([a-z][a-z0-9-]*)\]\]")
+CATEGORY_REF_RE = re.compile(r"\[\[((?=[0-9-]*[a-z])[a-z0-9][a-z0-9-]*)\]\]")
 # A skill heading is `## msk-<12 hex> <title>`: an immutable id and a title a
 # write may change. Sections are addressed by id (see skill_find_bounds), so
 # renaming a skill never breaks a caller that reads it by id.
@@ -41,6 +42,15 @@ def fence_mask(lines: list) -> list:
         else:
             mask[i] = open_
     return mask
+
+
+def prose_lines(text: str) -> list:
+    """[(line number, line)] outside fences, with inline code blanked: a
+    [[name]] or a marker shown as an example is not a link or a marker."""
+    lines = text.splitlines()
+    mask = fence_mask(lines)
+    return [(i + 1, CODE_SPAN_RE.sub("", line))
+            for i, line in enumerate(lines) if not mask[i]]
 
 
 def section_headers(lines: list) -> list:
@@ -87,7 +97,9 @@ def verified_of(lines: list, start: int, end: int):
     """The date (or 'never') of a section's verified marker, which sits within
     two lines of its heading at `start`; None without one."""
     for line in lines[start + 1 : min(start + 3, end)]:
-        m = VERIFIED_RE.search(line)
+        if FENCE_RE.match(line):
+            break
+        m = VERIFIED_RE.search(CODE_SPAN_RE.sub("", line))
         if m:
             return m.group(1)
     return None
@@ -96,8 +108,8 @@ def verified_of(lines: list, start: int, end: int):
 def sections_of(text: str) -> list:
     """Return [{name, verified}] for every '## ' header in the document."""
     lines = text.splitlines()
-    return [{"name": name, "verified": verified_of(lines, i, len(lines))}
-            for i, name in section_headers(lines)]
+    return [{"name": name, "verified": verified_of(lines, start, end)}
+            for start, end, name in section_spans(lines) if SECTION_RE.match(lines[start])]
 
 
 def section_at(lines: list, idx: int, headers: list = None) -> str:

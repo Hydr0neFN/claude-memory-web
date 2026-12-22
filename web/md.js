@@ -112,7 +112,7 @@ window.MD = (function () {
     // and they used to render as literal brackets. Only a valid category name is
     // linked, so ordinary double brackets in prose are left alone. Same dead-ref
     // handling as [[doc:slug]] above, against known.cats.
-    out = out.replace(/\[\[([a-z][a-z0-9-]*)\]\]/g, function (m, cat) {
+    out = out.replace(/\[\[((?=[0-9-]*[a-z])[a-z0-9][a-z0-9-]*)\]\]/g, function (m, cat) {
       if (known && !has(known.cats, cat)) {
         return '<span class="xref dead" title="no such category">' + cat + '</span>';
       }

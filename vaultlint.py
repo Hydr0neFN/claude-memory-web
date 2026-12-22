@@ -20,26 +20,16 @@ CHECKS = {
     "broken-doc-ref": "[[doc:slug]] link with no such doc",
     "unbound-handoff": "handoff doc that no category links",
     "duplicate-heading": "same '## ' heading twice: only the first is reachable",
-    "bad-verified": "verified marker that is malformed or in the future",
+    "bad-verified": "verified marker that is malformed, in the future or not read",
     "bad-skill-heading": "skill section without a valid '## msk-<id> <title>' heading",
     "oversize": "category over the %d KB soft cap" % (CAP_BYTES // 1024),
 }
 ROSTER_LINE_RE = re.compile(r"^\s*[-*+]\s+`([a-z0-9-]+)`")
-CODE_SPAN_RE = re.compile(r"`[^`]*`")
 VERIFIED_ANY_RE = re.compile(r"<!--\s*verified:\s*(.*?)\s*-->", re.IGNORECASE)
 
 
 def _finding(check: str, ns: str, name: str, line: int, detail: str) -> dict:
     return {"check": check, "namespace": ns, "name": name, "line": line, "detail": detail}
-
-
-def _prose(text: str) -> list:
-    """[(line number, line)] outside fences, with inline code blanked: a
-    [[name]] or a marker shown as an example is not a link or a marker."""
-    lines = text.splitlines()
-    mask = md.fence_mask(lines)
-    return [(i + 1, CODE_SPAN_RE.sub("", line))
-            for i, line in enumerate(lines) if not mask[i]]
 
 
 def _duplicates(ns: str, name: str, text: str) -> list:
@@ -63,6 +53,22 @@ def _bad_verified(value: str, today: str) -> str:
     if len(value) != 10:
         return "not a YYYY-MM-DD date: %r" % value
     return "in the future: %s" % value if value > today else ""
+
+
+def _unread_verified(lines: list) -> list:
+    """(line number, reason) of markers in sections whose date nothing shows:
+    only a lower-case marker in the two lines under the heading is read."""
+    out = []
+    prose = dict(md.prose_lines("\n".join(lines)))
+    for start, end, name in md.section_spans(lines):
+        if not name or md.verified_of(lines, start, end):
+            continue
+        for no in range(start + 1, end + 1):
+            m = VERIFIED_ANY_RE.search(prose.get(no, ""))
+            if m and (m.group(1) == "never" or re.fullmatch(r"\d{4}-\d{2}-\d{2}", m.group(1))):
+                out.append((no, "not read: put a lower-case marker directly under '## %s'" % name))
+                break
+    return out
 
 
 def _roster(memory: dict, exempt) -> list:
@@ -97,7 +103,7 @@ def run(memory: dict, docs: dict, skills: dict, exempt=lambda name: False,
     linked = set()
     for name, text in memory.items():
         linked.update(md.doc_refs_of(text))
-        for no, line in _prose(text):
+        for no, line in md.prose_lines(text):
             for ref in md.category_refs_of(line, name):
                 if ref not in memory:
                     out.append(_finding("broken-ref", "memory", name, no, "[[%s]]" % ref))
@@ -108,6 +114,8 @@ def run(memory: dict, docs: dict, skills: dict, exempt=lambda name: False,
                 why = _bad_verified(m.group(1), today)
                 if why:
                     out.append(_finding("bad-verified", "memory", name, no, why))
+        out += [_finding("bad-verified", "memory", name, no, why)
+                for no, why in _unread_verified(text.splitlines())]
         out += _duplicates("memory", name, text)
         size = len(text.encode("utf-8"))
         if size > CAP_BYTES:

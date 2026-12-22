@@ -49,7 +49,7 @@ import webauth
 from mdsections import (
     SECTION_RE, SKILL_HEADING_RE, SKILL_ID_RE, SKILL_REF_RE,
     category_refs_of, doc_refs_of, fence_mask, find_section_bounds, is_handoff_doc,
-    section_at, section_body, section_headers, section_spans, sections_of,
+    prose_lines, section_at, section_body, section_headers, section_spans, sections_of,
     skill_find_bounds, title_of, verified_of,
 )
 from storeio import atomic_write
@@ -2368,7 +2368,7 @@ def category_links(category: str, request: Request):
     links = {"links_to": [], "docs": [], "linked_from": []}
     found = False
     for other, raw, _mtime in read_tree(DATA_DIR):
-        text = raw.decode("utf-8")
+        text = "\n".join(line for _no, line in prose_lines(raw.decode("utf-8")))
         refs = category_refs_of(text, other.stem)
         if other == path:
             found = True

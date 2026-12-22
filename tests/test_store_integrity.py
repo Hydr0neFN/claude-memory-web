@@ -254,6 +254,38 @@ check("a scoped token is not offered links", "links" in [
     t for t in main.ds_scoped.tools if t["name"] == "memory_get"][0]["inputSchema"]["properties"], False)
 check("nor served them", "linked from" in scoped("memory_get", name="zz-heat", links=True)[1], False)
 
+err, text = tool("memory_edit", name="alpha", edits=[
+    {"op": "append", "section": "One", "new": "- short one"},
+    {"op": "append", "section": "Two", "new": "- the blue kayak needs fresh varnish, two new paddles, rope and a dry storage bag"}])
+check("the line just written is not its own duplicate", (err, "similar line" in text), (False, False))
+put("/memory/zz-long", "# L\n\n## Long\n- %s\n- %s\n\n## Other\n- x\n" % (
+    FACT, " ".join("filler%d" % n for n in range(40))))
+def write_long(body):
+    etag = req("GET", "/memory/zz-long")[1]["etag"].strip('"')
+    return tool("memory_write", name="zz-long", section="Long", etag=etag, content="## Long\n" + body)
+fill = " ".join("filler%d" % n for n in range(40))
+err, text = write_long("- %s\n- %s\n- new\n" % (FACT, fill))
+check("a section write does not report untouched lines", (err, "similar line" in text), (False, False))
+CJK = "車庫的電暖器從第七迴路取電，滿載時會讓第九號斷路器跳脫"
+put("/memory/zz-cjk", "# C\n\n## 電\n- %s\n" % CJK)
+err, text = write_long("- %s\n- %s\n- new\n- %s\n" % (FACT, fill, CJK))
+check("a new CJK duplicate next to longer lines is found",
+      (err, "similar line exists in: zz-cjk § 電" in text), (False, True))
+digit = DATA / "3d-print.md"
+digit.write_text("# P\n\n## A\n[[alpha]] `[[zz-heat]]`\n\n```\n[[zz-cjk]]\n```\n")
+put("/memory/zz-cjk", "# C\n\n## 電\n[[3d-print]] [[1]]\n")
+links = json.loads(req("GET", "/memory/3d-print/links")[2])
+check("links: digit names count, code examples do not",
+      (links["links_to"], links["linked_from"]), (["alpha"], ["zz-cjk"]))
+digit.unlink()
+put("/memory/zz-cjk", "# C\n")
+check("an empty section does not take the next one's date", main.sections_of(
+    "## E\n## N\n<!-- verified: 2026-01-01 -->\n## Q\n`<!-- verified: 2026-01-01 -->`\n"),
+    [{"name": "E", "verified": None}, {"name": "N", "verified": "2026-01-01"}, {"name": "Q", "verified": None}])
+import vaultlint
+check("lint flags markers nothing reads", [f["line"] for f in vaultlint.run(
+    {"a": "## A\n<!-- Verified: 2026-01-01 -->\n\n## B\nx\ny\n<!-- verified: 2026-01-01 -->\n"}, {}, {})], [2, 7])
+
 # -- get_many ---------------------------------------------------------------------
 err, text = tool("memory_get_many", items=[
     {"name": "alpha", "section": "Two"}, {"name": "nope"}, {"name": "ops", "namespace": "skills"}])

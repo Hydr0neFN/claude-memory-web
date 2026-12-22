@@ -27,6 +27,7 @@ import re
 import urllib.parse
 from datetime import datetime, timezone
 
+import searchrank
 import vaultlint
 from mdsections import find_section_bounds, section_at, section_headers, section_spans
 
@@ -62,9 +63,8 @@ INDEX_CAP = 60000
 READ_CAP = 40000
 GET_MANY_MAX = 20
 EDITS_MAX = 50
-# memory_edit / memory_write name lines elsewhere that hold SIMILAR_SHARE of the
+# memory_edit / memory_write name other lines that hold SIMILAR_SHARE of the
 # distinct words of a line just added; shorter lines match too much by chance.
-SIMILAR_WORD_RE = re.compile(r"[^\W_][\w.-]{2,}")
 SIMILAR_CHARS = 240      # a search snippet shows this much of a line
 SIMILAR_MIN_WORDS = 8
 SIMILAR_MAX_LINES = 3    # the longest ones; each costs one search
@@ -73,6 +73,15 @@ PIN_MARKER_RE = re.compile(r"<!--\s*pin:\s*[a-z][a-z0-9-]*\s*-->", re.IGNORECASE
 ROSTER_DESC_RE = re.compile(
     r"^\s*[-*+]\s+`([^`]+)`\s*(?:—|–|-|:)\s*(.+?)\s*$"
 )
+
+
+def _similar_words(line: str) -> set:
+    """What _similar_text compares: word stems of three letters or more, and
+    the two-character pieces of a CJK run."""
+    return {t for t in searchrank.tokenize(line[:SIMILAR_CHARS])
+            if len(t) > 2 or searchrank.CJK_RE.match(t)}
+
+
 HEADING_ERROR = "this edit changes a '## ' heading; use memory_write with section / rename_to"
 
 NS_PROP = {
@@ -952,18 +961,26 @@ class Server:
         return "links to: %s\ndocs: %s\nlinked from: %s" % tuple(
             ", ".join(links[k]) or "-" for k in ("links_to", "docs", "linked_from"))
 
-    async def _similar_text(self, args: dict, section: str, added: str, actor: str) -> str:
-        """Names lines elsewhere that hold most of the words of a line just
-        written, or "". Lines are compared, not sections: a long section shares
+    @staticmethod
+    def _similar_applies(args: dict) -> bool:
+        return (args.get("namespace") or "memory") == "memory" \
+            and not str(args.get("name") or "").startswith("protocol")
+
+    async def _similar_text(self, args: dict, before: str, after: str, actor: str) -> str:
+        """Names other lines that hold most of the words of a line this write
+        added, or "". Lines are compared, not sections: a long section shares
         most words with anything. Advice after a finished write: never fails it."""
-        name = str(args.get("name") or "")
-        if (args.get("namespace") or "memory") != "memory" or name.startswith("protocol"):
+        if not self._similar_applies(args):
             return ""
+        name = str(args.get("name") or "")
+        lines = after.splitlines()
+        added = {j + 1 for op, _i1, _i2, j1, j2 in difflib.SequenceMatcher(
+                     None, before.splitlines(), lines, autojunk=False).get_opcodes()
+                 if op in ("insert", "replace") for j in range(j1, j2)}
+        fresh = [(line, words) for line in sorted((lines[no - 1] for no in added), key=len, reverse=True)
+                 if len(words := _similar_words(line)) >= SIMILAR_MIN_WORDS]
         close = []
-        for line in sorted(added.splitlines(), key=len, reverse=True)[:SIMILAR_MAX_LINES]:
-            words = set(SIMILAR_WORD_RE.findall(line.lower()[:SIMILAR_CHARS]))
-            if len(words) < SIMILAR_MIN_WORDS:
-                break
+        for line, words in fresh[:SIMILAR_MAX_LINES]:
             try:
                 _, _, out = await self.rest(
                     "GET", "/memory/search",
@@ -972,9 +989,12 @@ class Server:
             except Exception:
                 return ""
             for h in hits:
-                other = set(SIMILAR_WORD_RE.findall(str(h.get("snippet") or "").lower()))
+                other = _similar_words(str(h.get("snippet") or ""))
                 where = "%s § %s :%s" % (h["category"], h.get("section") or "(top)", h["line"])
-                if (h["category"], h.get("section")) != (name, section) and where not in close \
+                if h["category"].startswith("protocol") or h.get("section") == "Sub-categories" \
+                        or (h["category"] == name and h["line"] in added):
+                    continue    # a roster or breadcrumb line repeats by design
+                if where not in close \
                         and len(words & other) >= SIMILAR_SHARE * len(words):
                     close.append(where)
         if not close:
@@ -1356,6 +1376,14 @@ class Server:
                           % (READ_CAP, "; ".join(skipped)))
         return "\n\n".join(blocks)
 
+    async def _current_text(self, args: dict, actor: str) -> str:
+        """The stored text, or "" when it cannot be read."""
+        try:
+            _, _, out = await self._named(args, actor, "GET")
+        except Exception:   # only feeds advice: must not hide a finished write
+            return ""
+        return out.decode("utf-8").replace("\r\n", "\n")
+
     async def _tool_write(self, args: dict, actor: str) -> str:
         content = args.get("content")
         if not isinstance(content, str) or not content.strip():
@@ -1369,6 +1397,8 @@ class Server:
                  "mode": "upsert" if args.get("upsert") else "",
                  "rename_to": args.get("rename_to"),
                  "topic": args.get("topic")}
+        compare = bool(args.get("section")) and self._similar_applies(args)
+        before = await self._current_text(args, actor) if compare else ""
         try:
             _, hdrs, _ = await self._named(args, actor, "PUT", query,
                                            body=content.encode("utf-8"), extra=extra)
@@ -1381,9 +1411,8 @@ class Server:
         if new and new == etag:
             msg = "no change (content identical). etag: %s" % new
         msg += _commit_warning(hdrs)
-        if args.get("section") and new != etag:
-            msg += await self._similar_text(args, args.get("rename_to") or args["section"],
-                                            content, actor)
+        if compare and before and new != etag:
+            msg += await self._similar_text(args, before, await self._current_text(args, actor), actor)
         return msg
 
     async def _tool_edit(self, args: dict, actor: str) -> str:
@@ -1422,8 +1451,7 @@ class Server:
             new_etag = unquote_etag(put_hdrs.get("etag", ""))
             return _line_cap(self._edit_result(before, after, name, where, new_etag)) \
                 + _commit_warning(put_hdrs) \
-                + await self._similar_text(args, sections[0], "\n".join(
-                    str(e.get("new") or "") for e in edits), actor)
+                + await self._similar_text(args, before, after, actor)
         raise ToolError("the file changes too fast; retry")
 
     async def _tool_delete(self, args: dict, actor: str) -> str:
