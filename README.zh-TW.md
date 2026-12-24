@@ -77,4 +77,4 @@ python3 devstub.py
 
 ## 授權條款
 
-MIT，見 [LICENSE](LICENSE)。
+Apache-2.0，見 [LICENSE](LICENSE)。此次變更之前的版本仍可依 MIT 授權使用。

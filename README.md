@@ -77,4 +77,4 @@ python3 devstub.py
 
 ## Licence
 
-MIT, see [LICENSE](LICENSE).
+Apache-2.0, see [LICENSE](LICENSE). Versions before this change stay available under MIT.
