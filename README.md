@@ -30,7 +30,7 @@ History is git too: any revision can be read, compared and restored, and a resto
 
 ## Connecting Claude (MCP)
 
-`POST /mcp` is an MCP server (Streamable HTTP, stateless, plain JSON) with fourteen tools: `memory_list`, `memory_index`, `memory_search`, `memory_get`, `memory_get_many`, `memory_lint`, `memory_write`, `memory_edit`, `memory_delete`, `memory_history`, `memory_pins`, `memory_recent`, `memory_issue_pass`, `memory_revoke_pass`. With `MEMORY_GRAB_URL` set there is a thirteenth, `memory_grab`, which asks a separate service for just the lines that answer a question and falls back to ranked search. Nothing is installed on the client.
+`POST /mcp` is an MCP server (Streamable HTTP, stateless, plain JSON) with fourteen tools: `memory_list`, `memory_index`, `memory_search`, `memory_get`, `memory_get_many`, `memory_lint`, `memory_write`, `memory_edit`, `memory_delete`, `memory_history`, `memory_pins`, `memory_recent`, `memory_issue_pass`, `memory_revoke_pass`. With `MEMORY_GRAB_URL` set there is a fifteenth, `memory_grab`, which asks a separate service for just the lines that answer a question and falls back to ranked search. Nothing is installed on the client.
 
 - **claude.ai and the Claude apps:** Settings → Connectors → Add custom connector, URL `https://<host>/mcp`. Sign in with Google or GitHub and click Allow. The connection is listed, and can be cut, on the UI's MCP page (`/#/keys`).
 - **Claude Code:** mint a key on that page and it hands you the command:
